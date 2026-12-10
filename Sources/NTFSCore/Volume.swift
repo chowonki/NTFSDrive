@@ -1,0 +1,371 @@
+import Foundation
+
+/// Well-known MFT record numbers.
+public enum MFTRef {
+    public static let mft: UInt64 = 0
+    public static let mftMirr: UInt64 = 1
+    public static let logFile: UInt64 = 2
+    public static let volume: UInt64 = 3
+    public static let attrDef: UInt64 = 4
+    public static let root: UInt64 = 5
+    public static let bitmap: UInt64 = 6
+    public static let boot: UInt64 = 7
+    public static let badClus: UInt64 = 8
+    public static let secure: UInt64 = 9
+    public static let upCase: UInt64 = 10
+    public static let extend: UInt64 = 11
+    public static let firstUser: UInt64 = 24    // records 12…23 are reserved, 16…23 for $MFT extents
+
+    public static func record(_ ref: UInt64) -> UInt64 { ref & 0x0000_FFFF_FFFF_FFFF }
+    public static func sequence(_ ref: UInt64) -> UInt16 { UInt16(ref >> 48) }
+    public static func make(_ record: UInt64, _ seq: UInt16) -> UInt64 { record | UInt64(seq) << 48 }
+}
+
+/// A file (MFT base record) with all of its attributes loaded.
+public struct NTFSFile {
+    public let record: UInt64
+    public let sequence: UInt16
+    public let linkCount: UInt16
+    public let isDirectory: Bool
+    public var attributes: [Attribute]
+    public let hasAttributeList: Bool
+    /// Extension records (from the attribute list).
+    public let extensionRecords: [UInt64]
+
+    public var reference: UInt64 { MFTRef.make(record, sequence) }
+
+    public func attribute(_ type: AttrType, name: [UInt16] = []) -> Attribute? {
+        attributes.first { $0.type == type.rawValue && $0.name == name }
+    }
+    public var data: Attribute? { attribute(.data) }
+    public var fileNames: [FileNameAttr] {
+        attributes.filter { $0.type == AttrType.fileName.rawValue }.compactMap { FileNameAttr($0.value) }
+    }
+    /// The name to show: Win32 / POSIX names win over the 8.3 DOS name.
+    public var primaryName: FileNameAttr? {
+        let names = fileNames
+        return names.first { $0.namespace != 2 } ?? names.first
+    }
+    public var standardInfo: [UInt8]? { attribute(.standardInformation)?.value }
+
+    public var created: UInt64 { standardInfo.map { $0.u64(0) } ?? 0 }
+    public var modified: UInt64 { standardInfo.map { $0.u64(8) } ?? 0 }
+    public var changed: UInt64 { standardInfo.map { $0.u64(0x10) } ?? 0 }
+    public var accessed: UInt64 { standardInfo.map { $0.u64(0x18) } ?? 0 }
+    public var fileAttributes: UInt32 { standardInfo.map { $0.u32(0x20) } ?? 0 }
+    public var size: UInt64 { isDirectory ? 0 : (data?.size ?? 0) }
+    public var allocatedSize: UInt64 {
+        guard let d = data else { return 0 }
+        return d.nonResident ? d.allocatedSize : UInt64((d.value.count + 7) / 8 * 8)
+    }
+    public var reparseTag: UInt32? {
+        guard let r = attribute(.reparsePoint), r.value.count >= 4 else { return nil }
+        return r.value.u32(0)
+    }
+}
+
+/// A directory entry from an $I30 index.
+public struct DirEntry {
+    public let reference: UInt64
+    public let fileName: FileNameAttr
+    public var record: UInt64 { MFTRef.record(reference) }
+    public var name: String { fileName.nameString }
+    public var isDirectory: Bool { fileName.fileAttributes & FileAttr.directory != 0 }
+}
+
+public final class NTFSVolume {
+    public let dev: AlignedDevice
+    public let boot: BootSector
+    public var clusterSize: Int { boot.clusterSize }
+    public var recordSize: Int { boot.mftRecordSize }
+    var mftData: Attribute!
+    var upcase: [UInt16] = []
+    public private(set) var volumeName = ""
+    public private(set) var ntfsVersion: (UInt8, UInt8) = (0, 0)
+    public internal(set) var volumeFlags: UInt16 = 0
+    var writing = false
+    var logReset = false
+    var allocHint: Int64 = 0
+    var mirrorCountStore: Int?
+    /// Directory entries whose duplicated sizes/times must be refreshed: dir record → child records.
+    var pendingDirUpdates: Set<UInt64> = []
+    /// Files unlinked while still open: nameless but kept until `releaseOrphan`.
+    var orphans: Set<UInt64> = []
+    let lock = NSRecursiveLock()
+    private var recordCache: [UInt64: MFTRecord] = [:]
+    private var recordCacheOrder: [UInt64] = []
+
+    public init(device: BlockDevice) throws {
+        dev = AlignedDevice(device)
+        boot = try BootSector(try dev.read(at: 0, count: 512))
+        guard boot.totalSectors * UInt64(boot.bytesPerSector) <= device.size + UInt64(boot.bytesPerSector) else {
+            throw NTFSError.corrupt("volume larger than device")
+        }
+        // Bootstrap: $MFT's own record sits at the start of the MFT.
+        var mftBytes = try dev.read(at: boot.mftLCN * UInt64(clusterSize), count: recordSize)
+        try Fixup.apply(&mftBytes)
+        let rec0 = MFTRecord(number: 0, bytes: mftBytes)
+        guard rec0.isValid else { throw NTFSError.corrupt("$MFT record") }
+        let frags = try rec0.attributes().filter { $0.type == AttrType.data.rawValue && $0.name.isEmpty }
+        guard !frags.isEmpty else { throw NTFSError.corrupt("$MFT has no data") }
+        mftData = Self.merge(frags)
+        // A large MFT keeps the rest of its runlist in extension records (via $ATTRIBUTE_LIST).
+        let mftFile = try file(0)
+        if let d = mftFile.data { mftData = d }
+        try loadUpcase()
+        try loadVolumeInfo()
+    }
+
+    // MARK: Records
+
+    func readRecord(_ n: UInt64) throws -> MFTRecord {
+        lock.lock(); defer { lock.unlock() }
+        if let r = recordCache[n] { return r }
+        let byteOfs = n * UInt64(recordSize)
+        guard byteOfs + UInt64(recordSize) <= mftData.dataSize else { throw NTFSError.notFound }
+        var b = try readNonResident(mftData, offset: byteOfs, count: recordSize)
+        guard Array(b[0..<4]) == Array("FILE".utf8) else {
+            if b.allSatisfy({ $0 == 0 }) || Array(b[0..<4]) == Array("BAAD".utf8) { throw NTFSError.notFound }
+            throw NTFSError.corrupt("record \(n) has no FILE signature")
+        }
+        try Fixup.apply(&b)
+        let r = MFTRecord(number: n, bytes: b)
+        recordCache[n] = r
+        recordCacheOrder.append(n)
+        if recordCacheOrder.count > 4096 {
+            for old in recordCacheOrder.prefix(1024) { recordCache[old] = nil }
+            recordCacheOrder.removeFirst(1024)
+        }
+        return r
+    }
+
+    func invalidateRecord(_ n: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        recordCache[n] = nil
+    }
+
+    func cacheRecord(_ r: MFTRecord) {
+        lock.lock(); defer { lock.unlock() }
+        if recordCache[r.number] == nil { recordCacheOrder.append(r.number) }
+        recordCache[r.number] = r
+    }
+
+    public func file(_ n: UInt64) throws -> NTFSFile {
+        lock.lock(); defer { lock.unlock() }
+        let base = try readRecord(n)
+        guard base.inUse, base.baseRecord == 0 else { throw NTFSError.notFound }
+        var recs = try base.attributes()
+        var extensions: [UInt64] = []
+        let listRec = recs.first { $0.type == AttrType.attributeList.rawValue }
+        if let listRec {
+            let list = listRec.nonResident ? try readNonResident(Self.merge([listRec]), offset: 0, count: Int(listRec.dataSize))
+                                           : listRec.value
+            var seen: Set<UInt64> = [n]
+            var p = 0
+            while p + 0x1A <= list.count {
+                let len = Int(list.u16(p + 4))
+                guard len >= 0x1A, p + len <= list.count else { break }
+                let rec = MFTRef.record(list.u64(p + 0x10))
+                if !seen.contains(rec) {
+                    seen.insert(rec)
+                    extensions.append(rec)
+                    let er = try readRecord(rec)
+                    if er.inUse, er.baseRecord == n { recs += try er.attributes() }
+                }
+                p += len
+            }
+        }
+        // Merge fragments by (type, name).
+        var groups: [[AttrRecord]] = []
+        for r in recs where r.type != AttrType.attributeList.rawValue {
+            if let i = groups.firstIndex(where: { $0[0].type == r.type && $0[0].name == r.name && $0[0].nonResident && r.nonResident }) {
+                groups[i].append(r)
+            } else {
+                groups.append([r])
+            }
+        }
+        var attrs = groups.map { Self.merge($0) }
+        if let listRec { attrs.append(Self.merge([listRec])) }
+        return NTFSFile(record: n, sequence: base.sequence, linkCount: base.linkCount, isDirectory: base.isDirectory,
+                        attributes: attrs, hasAttributeList: listRec != nil, extensionRecords: extensions)
+    }
+
+    static func merge(_ frags: [AttrRecord]) -> Attribute {
+        let sorted = frags.sorted { $0.lowestVCN < $1.lowestVCN }
+        let first = sorted[0]
+        return Attribute(type: first.type, name: first.name, nonResident: first.nonResident, flags: first.flags,
+                         value: first.value, compressionUnit: first.compressionUnit,
+                         allocatedSize: first.allocatedSize, dataSize: first.dataSize,
+                         initializedSize: first.initializedSize, runs: sorted.flatMap(\.runs), fragments: sorted)
+    }
+
+    // MARK: Reading attribute data
+
+    /// Disk byte ranges for `count` bytes at `offset` of a non-resident attribute (nil = sparse).
+    func extents(_ a: Attribute, offset: UInt64, count: Int) -> [(disk: UInt64?, length: Int)] {
+        var out: [(UInt64?, Int)] = []
+        let cs = UInt64(clusterSize)
+        var pos = offset
+        let end = offset + UInt64(count)
+        var ri = 0
+        while pos < end {
+            let vcn = Int64(pos / cs)
+            while ri < a.runs.count, a.runs[ri].vcn + a.runs[ri].length <= vcn { ri += 1 }
+            let inCluster = pos % cs
+            if ri >= a.runs.count || a.runs[ri].vcn > vcn {
+                // Not mapped (beyond the runlist or a hole): reads as zeros.
+                let next = ri < a.runs.count ? UInt64(a.runs[ri].vcn) * cs : end
+                let n = Int(min(end, max(next, pos + 1)) - pos)
+                out.append((nil, n)); pos += UInt64(n); continue
+            }
+            let r = a.runs[ri]
+            let runEnd = UInt64(r.vcn + r.length) * cs
+            let n = Int(min(end, runEnd) - pos)
+            if let lcn = r.lcn {
+                out.append((UInt64(lcn + (vcn - r.vcn)) * cs + inCluster, n))
+            } else {
+                out.append((nil, n))
+            }
+            pos += UInt64(n)
+        }
+        // Coalesce adjacent extents.
+        var merged: [(disk: UInt64?, length: Int)] = []
+        for e in out {
+            if let last = merged.last,
+               (last.disk == nil && e.0 == nil) || (last.disk != nil && e.0 != nil && last.disk! + UInt64(last.length) == e.0!) {
+                merged[merged.count - 1].length += e.1
+            } else {
+                merged.append((e.0, e.1))
+            }
+        }
+        return merged
+    }
+
+    func readNonResident(_ a: Attribute, offset: UInt64, count: Int) throws -> [UInt8] {
+        var out = [UInt8]()
+        out.reserveCapacity(count)
+        for e in extents(a, offset: offset, count: count) {
+            if let d = e.disk { out += try dev.read(at: d, count: e.length) }
+            else { out += [UInt8](repeating: 0, count: e.length) }
+        }
+        return out
+    }
+
+    /// Reads up to `count` bytes of an attribute's value at `offset` (short at end of data).
+    public func read(_ a: Attribute, offset: UInt64, count: Int) throws -> [UInt8] {
+        let size = a.size
+        guard offset < size, count > 0 else { return [] }
+        let n = Int(min(UInt64(count), size - offset))
+        if !a.nonResident { return Array(a.value[Int(offset)..<Int(offset) + n]) }
+        if a.isEncrypted { throw NTFSError.unsupported("encrypted file (EFS)") }
+        if a.isCompressed && a.compressionUnit > 0 { return try readCompressed(a, offset: offset, count: n) }
+        // Bytes past the initialized size read as zeros.
+        let initEnd = a.initializedSize
+        if offset >= initEnd { return [UInt8](repeating: 0, count: n) }
+        let real = Int(min(UInt64(n), initEnd - offset))
+        var out = try readNonResident(a, offset: offset, count: real)
+        if real < n { out += [UInt8](repeating: 0, count: n - real) }
+        return out
+    }
+
+    private func readCompressed(_ a: Attribute, offset: UInt64, count: Int) throws -> [UInt8] {
+        let unitClusters = 1 << a.compressionUnit
+        let unitBytes = unitClusters * clusterSize
+        var out = [UInt8]()
+        out.reserveCapacity(count)
+        var pos = offset
+        let end = offset + UInt64(count)
+        while pos < end {
+            let unit = pos / UInt64(unitBytes)
+            let unitStart = unit * UInt64(unitBytes)
+            let firstVCN = Int64(unit) * Int64(unitClusters)
+            // Count allocated clusters in this unit.
+            var allocated = 0
+            for r in a.runs where r.lcn != nil {
+                let s = max(r.vcn, firstVCN), e = min(r.vcn + r.length, firstVCN + Int64(unitClusters))
+                if e > s { allocated += Int(e - s) }
+            }
+            var unitData: [UInt8]
+            if allocated == 0 {
+                unitData = [UInt8](repeating: 0, count: unitBytes)
+            } else if allocated == unitClusters {
+                unitData = try readNonResident(a, offset: unitStart, count: unitBytes)
+            } else {
+                let raw = try readNonResident(a, offset: unitStart, count: allocated * clusterSize)
+                unitData = LZNT1.decompress(raw, outputSize: unitBytes)
+            }
+            let from = Int(pos - unitStart)
+            let take = min(unitBytes - from, Int(end - pos))
+            out += unitData[from..<from + take]
+            pos += UInt64(take)
+        }
+        return out
+    }
+
+    // MARK: Volume metadata
+
+    private func loadUpcase() throws {
+        let f = try file(MFTRef.upCase)
+        guard let d = f.data else { throw NTFSError.corrupt("$UpCase") }
+        let b = try read(d, offset: 0, count: Int(d.size))
+        upcase = (0..<(b.count / 2)).map { b.u16(2 * $0) }
+        if upcase.count < 65536 { upcase += (upcase.count..<65536).map { UInt16($0) } }
+    }
+
+    private func loadVolumeInfo() throws {
+        let f = try file(MFTRef.volume)
+        if let n = f.attribute(.volumeName) { volumeName = String(utf16Units: n.value.utf16(0, count: n.value.count / 2)) }
+        if let i = f.attribute(.volumeInformation), i.value.count >= 12 {
+            ntfsVersion = (i.value[8], i.value[9])
+            volumeFlags = i.value.u16(10)
+        }
+    }
+
+    public var isDirty: Bool { volumeFlags & 0x0001 != 0 }
+
+    // MARK: Names
+
+    func up(_ c: UInt16) -> UInt16 { upcase[Int(c)] }
+
+    /// NTFS filename collation: case-insensitive (via $UpCase), then case-sensitive.
+    func compareNames(_ a: [UInt16], _ b: [UInt16]) -> Int {
+        let n = min(a.count, b.count)
+        for i in 0..<n {
+            let x = up(a[i]), y = up(b[i])
+            if x != y { return x < y ? -1 : 1 }
+        }
+        if a.count != b.count { return a.count < b.count ? -1 : 1 }
+        for i in 0..<n where a[i] != b[i] { return a[i] < b[i] ? -1 : 1 }
+        return 0
+    }
+
+    func namesEqualIgnoringCase(_ a: [UInt16], _ b: [UInt16]) -> Bool {
+        guard a.count == b.count else { return false }
+        for i in 0..<a.count where up(a[i]) != up(b[i]) { return false }
+        return true
+    }
+
+    // MARK: Statistics
+
+    public func freeClusters() throws -> UInt64 {
+        let bm = try bitmap()
+        var used: UInt64 = 0
+        let total = Int(boot.totalClusters)
+        let fullBytes = total / 8
+        for i in 0..<fullBytes { used += UInt64(bm[i].nonzeroBitCount) }
+        for c in (fullBytes * 8)..<total where bm[c / 8] & (1 << (c % 8)) != 0 { used += 1 }
+        return boot.totalClusters - used
+    }
+
+    var bitmapCache: [UInt8]?
+
+    func bitmap() throws -> [UInt8] {
+        lock.lock(); defer { lock.unlock() }
+        if let b = bitmapCache { return b }
+        let f = try file(MFTRef.bitmap)
+        guard let d = f.data else { throw NTFSError.corrupt("$Bitmap") }
+        let b = try read(d, offset: 0, count: Int(d.size))
+        bitmapCache = b
+        return b
+    }
+}

@@ -1,0 +1,195 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+		B1C2D3E4F5A6000000000023 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000022; };
+		B1C2D3E4F5A6000000000025 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000024; };
+		B1C2D3E4F5A6000000000027 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000026; };
+		B1C2D3E4F5A6000000000029 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000028; };
+		B1C2D3E4F5A600000000002B = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A600000000002A; };
+		B1C2D3E4F5A600000000002D = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A600000000002C; };
+		B1C2D3E4F5A600000000002F = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A600000000002E; };
+		B1C2D3E4F5A6000000000031 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000030; };
+		B1C2D3E4F5A6000000000033 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000032; };
+		B1C2D3E4F5A6000000000035 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000034; };
+		B1C2D3E4F5A6000000000037 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000036; };
+		B1C2D3E4F5A6000000000039 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000038; };
+		B1C2D3E4F5A600000000003B = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A600000000003A; };
+		B1C2D3E4F5A600000000000D = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A600000000000C; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+
+		B1C2D3E4F5A6000000000018 = {isa = PBXContainerItemProxy; containerPortal = B1C2D3E4F5A6000000000001; proxyType = 1; remoteGlobalIDString = B1C2D3E4F5A600000000000F; remoteInfo = NTFSFS; };
+
+		B1C2D3E4F5A6000000000013 = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(EXTENSIONS_FOLDER_PATH)";
+			dstSubfolderSpec = 16;
+			files = ( B1C2D3E4F5A600000000000D, );
+			name = "Embed ExtensionKit Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+		B1C2D3E4F5A6000000000022 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "main.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000024 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NTFSFS.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000026 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Bytes.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000028 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Check.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A600000000002A = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Device.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A600000000002C = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FileOps.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A600000000002E = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Index.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000030 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "IndexWriter.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000032 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LZNT1.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000034 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Records.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000036 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Structures.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000038 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Volume.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A600000000003A = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Writer.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000007 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B1C2D3E4F5A600000000000A = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Host.entitlements; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000008 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000009 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Ext.entitlements; sourceTree = "<group>"; };
+		B1C2D3E4F5A600000000000B = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "NTFS Drive.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		B1C2D3E4F5A600000000000C = {isa = PBXFileReference; explicitFileType = "wrapper.extensionkit-extension"; includeInIndex = 0; path = NTFSFS.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+
+		B1C2D3E4F5A6000000000011 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
+		B1C2D3E4F5A6000000000015 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
+
+		B1C2D3E4F5A6000000000002 = {isa = PBXGroup; children = ( B1C2D3E4F5A6000000000004, B1C2D3E4F5A6000000000005, B1C2D3E4F5A6000000000006, B1C2D3E4F5A6000000000003, ); sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000003 = {isa = PBXGroup; children = ( B1C2D3E4F5A600000000000B, B1C2D3E4F5A600000000000C, ); name = Products; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000004 = {isa = PBXGroup; children = ( B1C2D3E4F5A6000000000022, B1C2D3E4F5A6000000000007, B1C2D3E4F5A600000000000A, ); path = Host; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000005 = {isa = PBXGroup; children = ( B1C2D3E4F5A6000000000024, B1C2D3E4F5A6000000000008, B1C2D3E4F5A6000000000009, ); path = Ext; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000006 = {isa = PBXGroup; children = ( B1C2D3E4F5A6000000000026, B1C2D3E4F5A6000000000028, B1C2D3E4F5A600000000002A, B1C2D3E4F5A600000000002C, B1C2D3E4F5A600000000002E, B1C2D3E4F5A6000000000030, B1C2D3E4F5A6000000000032, B1C2D3E4F5A6000000000034, B1C2D3E4F5A6000000000036, B1C2D3E4F5A6000000000038, B1C2D3E4F5A600000000003A, ); name = NTFSCore; path = ../Sources/NTFSCore; sourceTree = "<group>"; };
+
+		B1C2D3E4F5A600000000000E = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B1C2D3E4F5A600000000001C;
+			buildPhases = ( B1C2D3E4F5A6000000000010, B1C2D3E4F5A6000000000011, B1C2D3E4F5A6000000000012, B1C2D3E4F5A6000000000013, );
+			buildRules = ( );
+			dependencies = ( B1C2D3E4F5A6000000000017, );
+			name = NTFSDrive;
+			productName = NTFSDrive;
+			productReference = B1C2D3E4F5A600000000000B;
+			productType = "com.apple.product-type.application";
+		};
+		B1C2D3E4F5A600000000000F = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B1C2D3E4F5A600000000001F;
+			buildPhases = ( B1C2D3E4F5A6000000000014, B1C2D3E4F5A6000000000015, B1C2D3E4F5A6000000000016, );
+			buildRules = ( );
+			dependencies = ( );
+			name = NTFSFS;
+			productName = NTFSFS;
+			productReference = B1C2D3E4F5A600000000000C;
+			productType = "com.apple.product-type.extensionkit-extension";
+		};
+
+		B1C2D3E4F5A6000000000001 = {
+			isa = PBXProject;
+			attributes = { BuildIndependentTargetsInParallel = 1; LastSwiftUpdateCheck = 2700; LastUpgradeCheck = 2700; };
+			buildConfigurationList = B1C2D3E4F5A6000000000019;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = ko;
+			hasScannedForEncodings = 0;
+			knownRegions = ( en, ko, Base, );
+			mainGroup = B1C2D3E4F5A6000000000002;
+			productRefGroup = B1C2D3E4F5A6000000000003;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = ( B1C2D3E4F5A600000000000E, B1C2D3E4F5A600000000000F, );
+		};
+
+		B1C2D3E4F5A6000000000012 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
+		B1C2D3E4F5A6000000000016 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
+		B1C2D3E4F5A6000000000010 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( B1C2D3E4F5A6000000000023, ); runOnlyForDeploymentPostprocessing = 0; };
+		B1C2D3E4F5A6000000000014 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( B1C2D3E4F5A6000000000025, B1C2D3E4F5A6000000000027, B1C2D3E4F5A6000000000029, B1C2D3E4F5A600000000002B, B1C2D3E4F5A600000000002D, B1C2D3E4F5A600000000002F, B1C2D3E4F5A6000000000031, B1C2D3E4F5A6000000000033, B1C2D3E4F5A6000000000035, B1C2D3E4F5A6000000000037, B1C2D3E4F5A6000000000039, B1C2D3E4F5A600000000003B, ); runOnlyForDeploymentPostprocessing = 0; };
+		B1C2D3E4F5A6000000000017 = {isa = PBXTargetDependency; target = B1C2D3E4F5A600000000000F; targetProxy = B1C2D3E4F5A6000000000018; };
+
+		B1C2D3E4F5A600000000001A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = T998ZQDGUB;
+				ENABLE_HARDENED_RUNTIME = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				DEBUG_INFORMATION_FORMAT = dwarf;
+			};
+			name = Debug;
+		};
+		B1C2D3E4F5A600000000001B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = T998ZQDGUB;
+				ENABLE_HARDENED_RUNTIME = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+				ONLY_ACTIVE_ARCH = NO;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				DEBUG_INFORMATION_FORMAT = dwarf;
+			};
+			name = Release;
+		};
+		B1C2D3E4F5A600000000001D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_FILE = Host/Info.plist;
+				CODE_SIGN_ENTITLEMENTS = Host/Host.entitlements;
+				PRODUCT_BUNDLE_IDENTIFIER = com.chowonki.NTFSDrive;
+				PRODUCT_NAME = "NTFS Drive";
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
+			};
+			name = Debug;
+		};
+		B1C2D3E4F5A600000000001E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_FILE = Host/Info.plist;
+				CODE_SIGN_ENTITLEMENTS = Host/Host.entitlements;
+				PRODUCT_BUNDLE_IDENTIFIER = com.chowonki.NTFSDrive;
+				PRODUCT_NAME = "NTFS Drive";
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
+			};
+			name = Release;
+		};
+		B1C2D3E4F5A6000000000020 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_FILE = Ext/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = com.chowonki.NTFSDrive.ntfs;
+				PRODUCT_NAME = NTFSFS;
+				CODE_SIGN_ENTITLEMENTS = Ext/Ext.entitlements;
+				SKIP_INSTALL = YES;
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks @executable_path/../../../../Frameworks";
+			};
+			name = Debug;
+		};
+		B1C2D3E4F5A6000000000021 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_FILE = Ext/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = com.chowonki.NTFSDrive.ntfs;
+				PRODUCT_NAME = NTFSFS;
+				CODE_SIGN_ENTITLEMENTS = Ext/Ext.entitlements;
+				SKIP_INSTALL = YES;
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks @executable_path/../../../../Frameworks";
+			};
+			name = Release;
+		};
+
+		B1C2D3E4F5A6000000000019 = {isa = XCConfigurationList; buildConfigurations = ( B1C2D3E4F5A600000000001A, B1C2D3E4F5A600000000001B, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		B1C2D3E4F5A600000000001C = {isa = XCConfigurationList; buildConfigurations = ( B1C2D3E4F5A600000000001D, B1C2D3E4F5A600000000001E, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		B1C2D3E4F5A600000000001F = {isa = XCConfigurationList; buildConfigurations = ( B1C2D3E4F5A6000000000020, B1C2D3E4F5A6000000000021, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+	};
+	rootObject = B1C2D3E4F5A6000000000001;
+}

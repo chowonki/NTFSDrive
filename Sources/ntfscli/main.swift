@@ -1,0 +1,122 @@
+import Foundation
+import NTFSCore
+
+// ntfscli <image|/dev/rdiskN> <command> [args]
+//   info                 volume information
+//   ls [-a] <path>       list a directory (-a: include $-metafiles)
+//   cat <path>           write a file's data to stdout
+//   stat <path>          show a file's attributes
+
+func fail(_ msg: String) -> Never {
+    FileHandle.standardError.write((msg + "\n").data(using: .utf8)!)
+    exit(1)
+}
+
+func parent(_ vol: NTFSVolume, _ path: String) throws -> (NTFSFile, String) {
+    var comps = path.split(separator: "/").map(String.init)
+    guard let name = comps.popLast() else { fail("bad path") }
+    return (try vol.resolve(comps.joined(separator: "/")), name)
+}
+
+var args = Array(CommandLine.arguments.dropFirst())
+guard args.count >= 2 else { fail("usage: ntfscli <image> info|ls|cat|stat … ") }
+let imagePath = args.removeFirst()
+let command = args.removeFirst()
+let writable = ["put", "mkdir", "rm", "mv", "truncate", "write"].contains(command)
+
+do {
+    let dev = try FileDevice(path: imagePath, writable: writable)
+    let vol = try NTFSVolume(device: dev)
+
+    switch command {
+    case "info":
+        print("name: \(vol.volumeName)")
+        print("version: \(vol.ntfsVersion.0).\(vol.ntfsVersion.1)  dirty: \(vol.isDirty)")
+        print("cluster: \(vol.clusterSize)  record: \(vol.recordSize)  index block: \(vol.boot.indexBlockSize)")
+        print("clusters: \(vol.boot.totalClusters)  free: \(try vol.freeClusters())")
+        print(String(format: "serial: %016llX", vol.boot.serial))
+
+    case "ls":
+        let all = args.first == "-a"
+        if all { args.removeFirst() }
+        let dir = try vol.resolve(args.first ?? "/")
+        for e in try vol.list(dir) {
+            if !all && e.record < MFTRef.firstUser && e.name.hasPrefix("$") { continue }
+            let f = try vol.file(e.record)
+            let kind = f.isDirectory ? "d" : "-"
+            let date = ISO8601DateFormatter().string(from: NTFSTime.toDate(f.modified))
+            print("\(kind) \(String(f.size).padding(toLength: 12, withPad: " ", startingAt: 0)) \(date)  #\(e.record)  \(e.name)")
+        }
+
+    case "cat":
+        let f = try vol.resolve(args.first ?? "")
+        guard let d = f.data else { fail("no data") }
+        var off: UInt64 = 0
+        while off < d.size {
+            let chunk = try vol.read(d, offset: off, count: 1 << 20)
+            FileHandle.standardOutput.write(Data(chunk))
+            off += UInt64(chunk.count)
+        }
+
+    case "stat":
+        let f = try vol.resolve(args.first ?? "/")
+        print("record #\(f.record) seq \(f.sequence) links \(f.linkCount) dir \(f.isDirectory) attrlist \(f.hasAttributeList)")
+        print(String(format: "attributes 0x%08X", f.fileAttributes))
+        for a in f.attributes {
+            let name = a.nameString.isEmpty ? "" : " \"\(a.nameString)\""
+            if a.nonResident {
+                let runs = a.runs.map { "\($0.vcn)+\($0.length)@\($0.lcn.map(String.init) ?? "sparse")" }.joined(separator: " ")
+                print(String(format: "  0x%X", a.type) + "\(name) non-resident size \(a.dataSize) alloc \(a.allocatedSize) init \(a.initializedSize) flags \(a.flags) cu \(a.compressionUnit) runs [\(runs)]")
+            } else {
+                print(String(format: "  0x%X", a.type) + "\(name) resident \(a.value.count) bytes")
+            }
+        }
+        for n in f.fileNames { print("  name[\(n.namespace)] \(n.nameString) parent #\(n.parentRecord)") }
+
+    case "check":
+        let p = try vol.check()
+        p.prefix(40).forEach { print($0) }
+        print(p.isEmpty ? "clean" : "\(p.count) problems")
+
+    case "put":      // put <local file> <ntfs path>
+        let data = [UInt8](try Data(contentsOf: URL(fileURLWithPath: args[0])))
+        let (dir, name) = try parent(vol, args[1])
+        let f: NTFSFile
+        if let e = try? vol.lookup(dir, name: name) { f = try vol.file(e.record) }
+        else { f = try vol.create(in: dir.record, name: name, directory: false) }
+        try vol.truncate(record: f.record, size: 0)
+        var off = 0
+        while off < data.count {
+            let n = min(1 << 20, data.count - off)
+            try vol.write(record: f.record, offset: UInt64(off), bytes: Array(data[off..<off + n]))
+            off += n
+        }
+        try vol.finishWriting()
+
+    case "mkdir":
+        let (dir, name) = try parent(vol, args[0])
+        _ = try vol.create(in: dir.record, name: name, directory: true)
+        try vol.finishWriting()
+
+    case "rm":
+        let (dir, name) = try parent(vol, args[0])
+        try vol.remove(from: dir.record, name: name)
+        try vol.finishWriting()
+
+    case "mv":
+        let (a, an) = try parent(vol, args[0])
+        let (b, bn) = try parent(vol, args[1])
+        try vol.rename(from: a.record, name: an, to: b.record, newName: bn, replace: true)
+        try vol.finishWriting()
+
+    case "truncate":
+        let f = try vol.resolve(args[0])
+        try vol.truncate(record: f.record, size: UInt64(args[1])!)
+        try vol.finishWriting()
+
+    default:
+        fail("unknown command \(command)")
+    }
+} catch {
+    fail("error: \(error)")
+}

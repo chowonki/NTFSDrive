@@ -97,12 +97,28 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, FSMa
             do {
                 let vol = try NTFSVolume(device: FSKitDevice(r))
                 _ = try vol.list(try vol.file(MFTRef.root))
-                if let why = vol.readOnlyReason() { task.logMessage("NTFS: read-only: \(why)") }
+                if !args.contains("-n"), let why = vol.readOnlyReason() { task.logMessage("NTFS: 읽기 전용: \(why)") }
+                // "-q" is the quick check before mounting; anything else gets the full check.
+                if !args.contains("-q") {
+                    task.logMessage("NTFS: \(vol.volumeName.isEmpty ? r.bsdName : vol.volumeName) 검사 (MFT 레코드, 클러스터 비트맵, 디렉터리 인덱스, 링크 수)")
+                    let problems = try vol.check()
+                    for p in problems.prefix(200) { task.logMessage("NTFS: \(p)") }
+                    if problems.count > 200 { task.logMessage("NTFS: … 외 \(problems.count - 200)개") }
+                    task.logMessage(problems.isEmpty ? "NTFS: 문제 없음" : "NTFS: 문제 \(problems.count)개 발견")
+                    log.info("full check \(r.bsdName, privacy: .public): \(problems.count) problems")
+                    if !problems.isEmpty { failure = POSIXError(.EFTYPE) }
+                }
                 log.info("check \(r.bsdName, privacy: .public) \(args, privacy: .public): ok")
             } catch {
                 log.error("check \(r.bsdName, privacy: .public) failed: \(String(describing: error), privacy: .public)")
                 task.logMessage("NTFS: \(error)")
-                failure = POSIXError(.EIO)
+                if case NTFSError.corrupt = error {
+                    // Damaged structures are a finding, not a failure to run the check.
+                    task.logMessage("NTFS: 문제 1개 발견")
+                    failure = POSIXError(.EFTYPE)
+                } else {
+                    failure = POSIXError(.EIO)
+                }
             }
             progress.completedUnitCount = 1
             task.didComplete(error: failure)

@@ -14,7 +14,10 @@ xcodebuild -exportArchive -archivePath build/NTFSDrive.xcarchive \
   -allowProvisioningUpdates | grep -E "error|EXPORT"
 
 APP="build/export/NTFS Drive.app"
-ZIP="build/NTFSDrive.zip"
+VER=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP/Contents/Info.plist")
+ZIP="build/NTFSDrive-$VER.zip"
+DMG="build/NTFSDrive-$VER.dmg"
+rm -f build/NTFSDrive*.zip build/NTFSDrive*.dmg build/NTFSDrive*.sha256
 rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
 
@@ -23,6 +26,16 @@ if [[ "${NOTARIZE:-0}" == "1" ]]; then
   xcrun stapler staple "$APP"
   rm -f "$ZIP"
   ditto -c -k --keepParent "$APP" "$ZIP"
+  # 디스크 이미지: 앱 + 응용 프로그램 폴더 바로가기, 서명·공증·스테이플
+  STAGE=$(mktemp -d)
+  ditto "$APP" "$STAGE/NTFS Drive.app"
+  ln -s /Applications "$STAGE/Applications"
+  hdiutil create -quiet -volname "NTFS Drive $VER" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"
+  rm -rf "$STAGE"
+  codesign --sign "Developer ID Application: wonki cho (T998ZQDGUB)" --timestamp "$DMG"
+  xcrun notarytool submit "$DMG" --keychain-profile AppsPad --wait
+  xcrun stapler staple "$DMG"
+  (cd build && shasum -a 256 "${ZIP:t}" "${DMG:t}" > "NTFSDrive-$VER.sha256")
 fi
 # 빌드 폴더의 사본이 Launch Services에 남으면 FSKit이 확장을 못 띄움(-10814) → 해제
 LSR=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister

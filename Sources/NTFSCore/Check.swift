@@ -7,7 +7,8 @@ extension NTFSVolume {
         lock.lock(); defer { lock.unlock() }
         var problems: [String] = []
         let total = Int(boot.totalClusters)
-        var owner = [UInt64?](repeating: nil, count: total)
+        // Owning record + 1 per cluster (0 = none): 4 bytes a cluster keeps big disks affordable.
+        var owner = [UInt32](repeating: 0, count: total)
         let records = Int(mftData.dataSize) / recordSize
         guard let mftBm = try file(MFTRef.mft).attribute(.bitmap) else { return ["$MFT has no bitmap"] }
         let mftBits = try read(mftBm, offset: 0, count: Int(mftBm.size))
@@ -30,8 +31,8 @@ extension NTFSVolume {
                     guard let lcn = run.lcn else { continue }
                     for c in Int(lcn)..<Int(lcn + run.length) {
                         guard c < total else { problems.append("record \(n): cluster \(c) beyond volume"); break }
-                        if let o = owner[c], n != 8 { problems.append("cluster \(c) used by records \(o) and \(n)") }
-                        owner[c] = UInt64(n)
+                        if owner[c] != 0, n != 8 { problems.append("cluster \(c) used by records \(owner[c] - 1) and \(n)") }
+                        owner[c] = UInt32(truncatingIfNeeded: n + 1)
                     }
                 }
                 if a.dataSize > a.allocatedSize { problems.append("record \(n): data size > allocated") }
@@ -58,8 +59,8 @@ extension NTFSVolume {
         var leaked = 0, missing = 0
         for c in 0..<total {
             let used = bm[c >> 3] & (1 << (c & 7)) != 0
-            if used && owner[c] == nil { leaked += 1 }
-            if !used && owner[c] != nil { missing += 1; if missing <= 5 { problems.append("cluster \(c) used by \(owner[c]!) but free in $Bitmap") } }
+            if used && owner[c] == 0 { leaked += 1 }
+            if !used && owner[c] != 0 { missing += 1; if missing <= 5 { problems.append("cluster \(c) used by \(owner[c] - 1) but free in $Bitmap") } }
         }
         // The boot sector (cluster 0) belongs to $Boot; anything else unowned is a leak.
         if leaked > 0 { problems.append("\(leaked) clusters marked used but owned by nothing") }

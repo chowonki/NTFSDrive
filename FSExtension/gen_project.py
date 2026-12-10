@@ -23,7 +23,7 @@ def nid():
 ids = {k: nid() for k in """proj main_grp prod_grp host_grp ext_grp core_grp
 host_plist_ref ext_plist_ref ext_ent_ref host_ent_ref host_app_ref ext_appex_ref embed_bf
 host_tgt ext_tgt host_src_ph host_fw_ph host_res_ph host_embed_ph ext_src_ph ext_fw_ph ext_res_ph
-dep proxy proj_cfgs proj_dbg proj_rel host_cfgs host_dbg host_rel ext_cfgs ext_dbg ext_rel""".split()}
+icon_ref icon_bf dep proxy proj_cfgs proj_dbg proj_rel host_cfgs host_dbg host_rel ext_cfgs ext_dbg ext_rel""".split()}
 
 host_files = sorted(os.path.basename(p) for p in glob.glob(os.path.join(here, "Host", "*.swift")))
 ext_files = sorted(os.path.basename(p) for p in glob.glob(os.path.join(here, "Ext", "*.swift")))
@@ -99,7 +99,9 @@ pbx = f"""// !$*UTF8*$!
 			runOnlyForDeploymentPostprocessing = 0;
 		}};
 
-{file_refs}		{i['host_plist_ref']} = {{isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; }};
+{file_refs}		{i['icon_ref']} = {{isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; }};
+		{i['icon_bf']} = {{isa = PBXBuildFile; fileRef = {i['icon_ref']}; }};
+		{i['host_plist_ref']} = {{isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; }};
 		{i['host_ent_ref']} = {{isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Host.entitlements; sourceTree = "<group>"; }};
 		{i['ext_plist_ref']} = {{isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; }};
 		{i['ext_ent_ref']} = {{isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Ext.entitlements; sourceTree = "<group>"; }};
@@ -111,7 +113,7 @@ pbx = f"""// !$*UTF8*$!
 
 		{i['main_grp']} = {{isa = PBXGroup; children = ( {i['host_grp']}, {i['ext_grp']}, {i['core_grp']}, {i['prod_grp']}, ); sourceTree = "<group>"; }};
 		{i['prod_grp']} = {{isa = PBXGroup; children = ( {i['host_app_ref']}, {i['ext_appex_ref']}, ); name = Products; sourceTree = "<group>"; }};
-		{i['host_grp']} = {{isa = PBXGroup; children = ( {grp('host')}, {i['host_plist_ref']}, {i['host_ent_ref']}, ); path = Host; sourceTree = "<group>"; }};
+		{i['host_grp']} = {{isa = PBXGroup; children = ( {grp('host')}, {i['icon_ref']}, {i['host_plist_ref']}, {i['host_ent_ref']}, ); path = Host; sourceTree = "<group>"; }};
 		{i['ext_grp']} = {{isa = PBXGroup; children = ( {grp('ext')}, {i['ext_plist_ref']}, {i['ext_ent_ref']}, ); path = Ext; sourceTree = "<group>"; }};
 		{i['core_grp']} = {{isa = PBXGroup; children = ( {grp('core')}, ); name = NTFSCore; path = ../Sources/NTFSCore; sourceTree = "<group>"; }};
 
@@ -153,7 +155,7 @@ pbx = f"""// !$*UTF8*$!
 			targets = ( {i['host_tgt']}, {i['ext_tgt']}, );
 		}};
 
-		{i['host_res_ph']} = {{isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; }};
+		{i['host_res_ph']} = {{isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ( {i['icon_bf']}, ); runOnlyForDeploymentPostprocessing = 0; }};
 		{i['ext_res_ph']} = {{isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; }};
 		{i['host_src_ph']} = {{isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( {bf(['host'])}, ); runOnlyForDeploymentPostprocessing = 0; }};
 		{i['ext_src_ph']} = {{isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( {bf(['ext', 'core'])}, ); runOnlyForDeploymentPostprocessing = 0; }};

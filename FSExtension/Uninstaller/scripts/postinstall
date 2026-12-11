@@ -1,0 +1,61 @@
+#!/bin/sh
+# NTFS Drive 제거 패키지: 앱, 디스크 유틸리티의 NTFS 포맷(/Library/Filesystems/ntfsdrive.fs),
+# 앱·확장의 사용자 설정을 지운다. 설치 프로그램이 root로 실행한다.
+# Only the running system has the app's volumes and services.
+[ "${3:-/}" -ef / ] || exit 0
+say() { echo "NTFS Drive 제거: $*"; }
+
+# 1. 앱을 끝낸다.
+/usr/bin/pkill -x "NTFS Drive" 2>/dev/null || true
+
+# 2. NTFS Drive가 연결한 볼륨을 먼저 연결 해제한다. 확장을 지우는 순간 그 볼륨들은 깨진
+#    상태로 남기 때문에, 하나라도 해제하지 못하면 아무것도 지우지 않고 멈춘다.
+for dev in $(/sbin/mount | /usr/bin/awk '/fskit/ { print $1 }'); do
+  bundle=$(/usr/sbin/diskutil info "$dev" 2>/dev/null | /usr/bin/awk -F': *' '/Type \(Bundle\)/ { print $2 }')
+  [ "$bundle" = ntfsdrive ] || continue
+  if ! /usr/sbin/diskutil unmount "$dev" >/dev/null 2>&1 || /sbin/mount | /usr/bin/grep -q "^$dev on "; then
+    say "$dev 디스크를 연결 해제하지 못했습니다. 디스크를 쓰는 앱을 닫고 다시 실행하세요."
+    exit 1
+  fi
+done
+
+# 3. 앱: /Applications와 사용자별 응용 프로그램 폴더에 있는 것 (같은 ID로 찾음).
+LSR=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+apps="/Applications/NTFS Drive.app"
+found=$(/usr/bin/mdfind "kMDItemCFBundleIdentifier == 'com.chowonki.NTFSDrive'" 2>/dev/null)
+OLDIFS=$IFS; IFS='
+'
+for app in $apps $found; do
+  case "$app" in /Applications/*.app|/Users/*/Applications/*.app) ;; *) continue ;; esac
+  [ -d "$app" ] || continue
+  id=$(/usr/libexec/PlistBuddy -c "Print CFBundleIdentifier" "$app/Contents/Info.plist" 2>/dev/null)
+  [ "$id" = com.chowonki.NTFSDrive ] || continue
+  "$LSR" -u "$app" >/dev/null 2>&1 || true
+  /bin/rm -rf "$app" && say "지움: $app"
+done
+IFS=$OLDIFS
+
+# 4. 디스크 유틸리티의 NTFS 포맷. StorageKit은 실행 중 목록을 기억하므로 다시 띄운다.
+if [ -e /Library/Filesystems/ntfsdrive.fs ]; then
+  /bin/rm -rf /Library/Filesystems/ntfsdrive.fs && say "지움: /Library/Filesystems/ntfsdrive.fs"
+  if pid=$(/usr/bin/pgrep -x -u root storagekitd); then
+    /usr/bin/killall -TERM -u root storagekitd 2>/dev/null || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do /bin/kill -0 "$pid" 2>/dev/null || break; /bin/sleep 0.5; done
+  fi
+fi
+
+# 5. 사용자 설정과 확장의 데이터 (로그인한 사용자 모두).
+for home in /Users/*; do
+  [ -d "$home/Library" ] || continue
+  for f in \
+    "Library/Preferences/com.chowonki.NTFSDrive.plist" \
+    "Library/Containers/com.chowonki.NTFSDrive.ntfs" \
+    "Library/Application Scripts/com.chowonki.NTFSDrive.ntfs" \
+    "Library/Caches/com.chowonki.NTFSDrive" \
+    "Library/HTTPStorages/com.chowonki.NTFSDrive" \
+    "Library/Saved Application State/com.chowonki.NTFSDrive.savedState"; do
+    [ -e "$home/$f" ] || [ -L "$home/$f" ] || continue
+    /bin/rm -rf "$home/$f" 2>/dev/null && say "지움: $home/$f" || say "지우지 못함: $home/$f"
+  done
+done
+exit 0

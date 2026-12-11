@@ -70,9 +70,15 @@ public final class FileDevice: BlockDevice {
     public let size: UInt64
     public let isWritable: Bool
 
-    public init(path: String, writable: Bool, sectorSize: Int = 512) throws {
-        fd = open(path, writable ? O_RDWR : O_RDONLY)
+    public convenience init(path: String, writable: Bool, sectorSize: Int = 512) throws {
+        let fd = open(path, writable ? O_RDWR : O_RDONLY)
         guard fd >= 0 else { throw NTFSError.io("open \(path): \(String(cString: strerror(errno)))") }
+        self.init(fileDescriptor: fd, writable: writable, sectorSize: sectorSize)
+    }
+
+    /// Takes ownership of an open descriptor (closed when the device goes away).
+    public init(fileDescriptor fd: Int32, writable: Bool, sectorSize: Int = 512) {
+        self.fd = fd
         var st = stat()
         fstat(fd, &st)
         if (st.st_mode & S_IFMT) == S_IFCHR || (st.st_mode & S_IFMT) == S_IFBLK {
@@ -114,7 +120,16 @@ public final class FileDevice: BlockDevice {
         }
     }
 
-    public func flush() throws { if fcntl(fd, F_FULLFSYNC) != 0 { _ = fsync(fd) } }
+    public func flush() throws {
+        var st = stat()
+        let isDevice = fstat(fd, &st) == 0 && ((st.st_mode & S_IFMT) == S_IFCHR || (st.st_mode & S_IFMT) == S_IFBLK)
+        if !isDevice && fcntl(fd, F_FULLFSYNC) == 0 { return }
+        if fsync(fd) != 0 { throw NTFSError.io("fsync: \(String(cString: strerror(errno)))") }
+        // Ask the drive to empty its volatile write cache.
+        if isDevice, ioctl(fd, 0x20006416 /* DKIOCSYNCHRONIZECACHE */) != 0, errno != ENOTTY, errno != ENOTSUP {
+            throw NTFSError.io("synchronize cache: \(String(cString: strerror(errno)))")
+        }
+    }
 }
 
 /// Byte-granular reads/writes on top of a sector device. Metadata writes can be deferred: they

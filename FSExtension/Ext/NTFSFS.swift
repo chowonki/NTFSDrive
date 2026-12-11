@@ -15,9 +15,13 @@ final class FSKitDevice: BlockDevice {
     let sectorSize: Int
     let size: UInt64
     let isWritable: Bool
+    /// Outside a mount (format), FSKit has no metadata cache to flush: resource writes go
+    /// straight to the device and `metadataFlush` fails with EIO.
+    let maintenance: Bool
 
-    init(_ r: FSBlockDeviceResource) {
+    init(_ r: FSBlockDeviceResource, maintenance: Bool = false) {
         resource = r
+        self.maintenance = maintenance
         sectorSize = Int(max(r.blockSize, 512))
         size = r.blockSize * r.blockCount
         isWritable = r.isWritable
@@ -26,8 +30,14 @@ final class FSKitDevice: BlockDevice {
     func readAligned(at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer) throws {
         var done = 0
         while done < buffer.count {
-            let n = try resource.read(into: UnsafeMutableRawBufferPointer(rebasing: buffer[done...]),
+            let n: Int
+            do {
+                n = try resource.read(into: UnsafeMutableRawBufferPointer(rebasing: buffer[done...]),
                                       startingAt: off_t(offset) + off_t(done), length: buffer.count - done)
+            } catch {
+                log.error("read \(offset + UInt64(done)) +\(buffer.count - done) failed: \(String(describing: error), privacy: .public)")
+                throw error
+            }
             if n <= 0 { throw NTFSError.io("short read at \(offset)") }
             done += n
         }
@@ -36,15 +46,27 @@ final class FSKitDevice: BlockDevice {
     func writeAligned(at offset: UInt64, from buffer: UnsafeRawBufferPointer) throws {
         var done = 0
         while done < buffer.count {
-            let n = try resource.write(from: UnsafeRawBufferPointer(rebasing: buffer[done...]),
+            let n: Int
+            do {
+                n = try resource.write(from: UnsafeRawBufferPointer(rebasing: buffer[done...]),
                                        startingAt: off_t(offset) + off_t(done), length: buffer.count - done)
+            } catch {
+                log.error("write \(offset + UInt64(done)) +\(buffer.count - done) failed: \(String(describing: error), privacy: .public)")
+                throw error
+            }
             if n <= 0 { throw NTFSError.io("short write at \(offset)") }
             done += n
         }
     }
 
     /// Pushes everything written so far to the device (FSKit's resource cache flush).
-    func flush() throws { try resource.metadataFlush() }
+    func flush() throws {
+        if maintenance { return }
+        do { try resource.metadataFlush() } catch {
+            log.error("metadataFlush failed: \(String(describing: error), privacy: .public)")
+            throw error
+        }
+    }
 }
 
 final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, FSManageableResourceMaintenanceOperations {
@@ -66,6 +88,13 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, FSMa
     func loadResource(resource: FSResource, options: FSTaskOptions, replyHandler: @escaping (FSVolume?, (any Error)?) -> Void) {
         guard let r = resource as? FSBlockDeviceResource else { return replyHandler(nil, POSIXError(.EINVAL)) }
         self.resource = r
+        // newfs_fskit loads the resource with "-f" before startFormat: the disk may hold anything
+        // (or nothing), so don't try to read it. The volume is only a handle for the format task.
+        if options.taskOptions.contains("-f") {
+            containerStatus = .ready
+            let name = FSFileName(string: "NTFS")
+            return replyHandler(FSVolume(volumeID: FSVolume.Identifier(uuid: UUID()), volumeName: name), nil)
+        }
         do {
             let vol = try NTFSVolume(device: FSKitDevice(r))
             log.info("load \(r.bsdName, privacy: .public): \(vol.volumeName, privacy: .public) writable=\(r.isWritable)")
@@ -126,8 +155,34 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, FSMa
         return progress
     }
 
+    /// `newfs_fskit -t ntfsdrive [-v label] device`: writes a new, empty NTFS volume.
     func startFormat(task: FSTask, options: FSTaskOptions) throws -> Progress {
-        throw POSIXError(.ENOTSUP)
+        guard let r = resource else { throw POSIXError(.ENODEV) }
+        guard r.isWritable else { throw POSIXError(.EROFS) }
+        let args = options.taskOptions
+        var label = ""
+        if let i = args.firstIndex(of: "-v"), i + 1 < args.count { label = args[i + 1] }
+        guard label.utf16.count <= NTFSFormatter.maxLabelLength else { throw POSIXError(.ENAMETOOLONG) }
+        let progress = Progress(totalUnitCount: 100)
+        log.info("format \(r.bsdName, privacy: .public) label=\(label, privacy: .public) block=\(r.blockSize) count=\(r.blockCount) phys=\(r.physicalBlockSize)")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var failure: (any Error)?
+            do {
+                task.logMessage("NTFS: \(r.bsdName) 포맷 중…")
+                try NTFSFormatter.format(FSKitDevice(r, maintenance: true), options: .init(label: label)) { f in
+                    progress.completedUnitCount = Int64(f * 100)
+                }
+                task.logMessage("NTFS: 포맷 완료")
+                log.info("format \(r.bsdName, privacy: .public): ok")
+            } catch {
+                log.error("format \(r.bsdName, privacy: .public) failed: \(String(describing: error), privacy: .public)")
+                task.logMessage("NTFS: 포맷 실패: \(error)")
+                failure = (error as? NTFSError).map { _ in POSIXError(.EIO) } ?? error
+            }
+            progress.completedUnitCount = 100
+            task.didComplete(error: failure)
+        }
+        return progress
     }
 }
 

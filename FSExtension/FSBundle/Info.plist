@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>ko</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.chowonki.NTFSDrive.fs</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>ntfsdrive</string>
+	<key>CFBundlePackageType</key>
+	<string>fs  </string>
+	<key>CFBundleShortVersionString</key>
+	<string>0</string>
+	<key>CFBundleVersion</key>
+	<string>0</string>
+	<key>FSPersonalities</key>
+	<dict>
+		<key>NTFSDrive</key>
+		<dict>
+			<key>FSName</key>
+			<string>NTFS (NTFS Drive)</string>
+			<key>FSSubType</key>
+			<integer>0</integer>
+			<key>FSFormatExecutable</key>
+			<string>newfs_ntfsdrive</string>
+			<key>FSFormatArguments</key>
+			<string></string>
+			<key>FSFormatContentMask</key>
+			<string>Windows_NTFS</string>
+			<key>FSFormatMinimumSize</key>
+			<integer>8388608</integer>
+			<key>FSFormatMaximumSize</key>
+			<integer>281474976710656</integer>
+		</dict>
+	</dict>
+</dict>
+</plist>

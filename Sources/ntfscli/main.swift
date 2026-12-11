@@ -22,10 +22,23 @@ var args = Array(CommandLine.arguments.dropFirst())
 guard args.count >= 2 else { fail("usage: ntfscli <image> info|ls|cat|stat … ") }
 let imagePath = args.removeFirst()
 let command = args.removeFirst()
+// NTFS_SECTOR_SIZE=4096 treats an image as a 4K-sector device (for testing).
+let sectorSize = Int(ProcessInfo.processInfo.environment["NTFS_SECTOR_SIZE"] ?? "") ?? 512
 let writable = ["put", "mkdir", "rm", "mv", "truncate", "write"].contains(command)
 
+if command == "format" {   // format [label] [cluster size]
+    do {
+        let dev = try FileDevice(path: imagePath, writable: true, sectorSize: sectorSize)
+        let label = args.first ?? ""
+        let cs = args.count > 1 ? Int(args[1]) : nil
+        try NTFSFormatter.format(dev, options: .init(label: label, clusterSize: cs))
+        print("formatted")
+    } catch { fail("\(error)") }
+    exit(0)
+}
+
 do {
-    let dev = try FileDevice(path: imagePath, writable: writable)
+    let dev = try FileDevice(path: imagePath, writable: writable, sectorSize: sectorSize)
     let vol = try NTFSVolume(device: dev)
 
     switch command {

@@ -23,7 +23,7 @@ def nid():
 ids = {k: nid() for k in """proj main_grp prod_grp host_grp ext_grp core_grp
 host_plist_ref ext_plist_ref ext_ent_ref host_ent_ref host_app_ref ext_appex_ref embed_bf
 host_tgt ext_tgt host_src_ph host_fw_ph host_res_ph host_embed_ph ext_src_ph ext_fw_ph ext_res_ph
-icon_ref icon_bf dep proxy proj_cfgs proj_dbg proj_rel host_cfgs host_dbg host_rel ext_cfgs ext_dbg ext_rel""".split()}
+icon_ref icon_bf fs_ph dep proxy proj_cfgs proj_dbg proj_rel host_cfgs host_dbg host_rel ext_cfgs ext_dbg ext_rel""".split()}
 
 host_files = sorted(os.path.basename(p) for p in glob.glob(os.path.join(here, "Host", "*.swift")))
 ext_files = sorted(os.path.basename(p) for p in glob.glob(os.path.join(here, "Ext", "*.swift")))
@@ -61,7 +61,8 @@ host_bs = f"""				INFOPLIST_FILE = Host/Info.plist;
 				CODE_SIGN_ENTITLEMENTS = Host/Host.entitlements;
 				PRODUCT_BUNDLE_IDENTIFIER = {HOST_ID};
 				PRODUCT_NAME = "NTFS Drive";
-				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";"""
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;"""
 ext_bs = f"""				INFOPLIST_FILE = Ext/Info.plist;
 				PRODUCT_BUNDLE_IDENTIFIER = {EXT_ID};
 				PRODUCT_NAME = NTFSFS;
@@ -120,7 +121,7 @@ pbx = f"""// !$*UTF8*$!
 		{i['host_tgt']} = {{
 			isa = PBXNativeTarget;
 			buildConfigurationList = {i['host_cfgs']};
-			buildPhases = ( {i['host_src_ph']}, {i['host_fw_ph']}, {i['host_res_ph']}, {i['host_embed_ph']}, );
+			buildPhases = ( {i['host_src_ph']}, {i['host_fw_ph']}, {i['host_res_ph']}, {i['host_embed_ph']}, {i['fs_ph']}, );
 			buildRules = ( );
 			dependencies = ( {i['dep']}, );
 			name = NTFSDrive;
@@ -155,6 +156,18 @@ pbx = f"""// !$*UTF8*$!
 			targets = ( {i['host_tgt']}, {i['ext_tgt']}, );
 		}};
 
+		{i['fs_ph']} = {{
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ( );
+			inputPaths = ( );
+			name = "Build Disk Utility format bundle";
+			outputPaths = ( );
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/zsh;
+			shellScript = "\\"$SRCROOT/build-fs-bundle.sh\\"\\n";
+		}};
 		{i['host_res_ph']} = {{isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ( {i['icon_bf']}, ); runOnlyForDeploymentPostprocessing = 0; }};
 		{i['ext_res_ph']} = {{isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; }};
 		{i['host_src_ph']} = {{isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( {bf(['host'])}, ); runOnlyForDeploymentPostprocessing = 0; }};

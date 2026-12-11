@@ -1,6 +1,7 @@
 import AppKit
 import DiskArbitration
 import Foundation
+import Security
 
 /// One NTFS partition as Disk Arbitration describes it.
 struct NTFSDisk: Identifiable, Equatable {
@@ -24,6 +25,8 @@ struct NTFSDisk: Identifiable, Equatable {
     var freeBytes: Int64?
 
     var isMounted: Bool { mountURL != nil }
+    /// Recognized by another vendor's NTFS file system rather than macOS's own.
+    var isThirdParty: Bool { if case .other(let n) = driver { return n.hasPrefix("다른 NTFS 앱") }; return false }
     var displayName: String { name.isEmpty ? "이름 없는 NTFS" : name }
 }
 
@@ -41,6 +44,24 @@ final class DiskStore: ObservableObject {
     @Published private(set) var extensionState: ExtensionState = .unknown
     @Published var busy: Set<String> = []
     @Published var alert: String?
+    /// Set when checking a physical disk needs Full Disk Access first.
+    @Published var needsFullDiskAccess = false
+
+    /// Even as root, a command can open a physical disk's device only if the app it runs for
+    /// has Full Disk Access (privacy protection follows the responsible app). The TCC database
+    /// is readable only with that access, which makes it the usual way to test for it.
+    nonisolated static var hasFullDiskAccess: Bool {
+        let fd = Darwin.open("/Library/Application Support/com.apple.TCC/TCC.db", O_RDONLY)
+        if fd >= 0 { close(fd); return true }
+        return errno != EPERM && errno != EACCES
+    }
+
+    /// False (and asks for Full Disk Access) when `device` needs it and the app lacks it.
+    private func canAccessDevice(_ device: String) -> Bool {
+        if access("/dev/\(device)", W_OK) == 0 || Self.hasFullDiskAccess { return true }
+        needsFullDiskAccess = true
+        return false
+    }
 
     private let session: DASession
     private var raw: [String: DADisk] = [:]
@@ -62,6 +83,7 @@ final class DiskStore: ObservableObject {
             MainActor.assumeIsolated { me.update(disk) }
         }, ctx)
         refreshExtensionState()
+        refreshFormatSupport()
     }
 
     // MARK: Disk list
@@ -107,6 +129,8 @@ final class DiskStore: ObservableObject {
         case fsShortName?: driver = .ours
         case "ntfs"?: driver = .other("macOS 기본 NTFS(읽기 전용)")
         case nil where ntfsContent.contains(content): driver = .unknown
+        // Another NTFS file system (NTFS for Mac apps such as NTFS4Mac) recognized it.
+        case let k? where k.lowercased().contains("ntfs"): driver = .other("다른 NTFS 앱(\(k))")
         default: return nil
         }
         var whole: String?
@@ -234,16 +258,36 @@ final class DiskStore: ObservableObject {
     /// Read-only check through the extension (`fsck_fskit -n`). The volume is unmounted for the
     /// check and mounted again afterwards.
     func check(_ d: NTFSDisk) {
-        guard checking == nil, !isWorking(d) else { return }
+        guard checking == nil, !isWorking(d), canAccessDevice(d.bsdName) else { return }
         checking = d.bsdName
         let wasMounted = d.isMounted
         let finish: (Bool) -> Void = { [weak self] proceed in
             guard let self else { return }
             guard proceed else { self.checking = nil; return }
             Task.detached {
-                let r = try? Self.run("/sbin/fsck_fskit", ["-t", Self.fsShortName, "-n", "/dev/\(d.bsdName)"])
+                let script = """
+                    \(Self.guardFunction)
+                    same \(d.bsdName) Size \(d.size)
+                    asuser \(d.bsdName) /sbin/fsck_fskit -t \(Self.fsShortName) -n /dev/\(d.bsdName)
+                    """
+                let sr = Self.runDeviceScript(script, device: d.bsdName,
+                                              prompt: "NTFS Drive가 디스크를 검사하려고 합니다.")
+                if case .cancelled = sr {
+                    await MainActor.run {
+                        self.checking = nil
+                        if wasMounted, let disk = self.raw[d.bsdName] { Self.mount(disk) { _ in } }
+                    }
+                    return
+                }
+                var status: Int32 = 1, raw = "fsck_fskit을 실행하지 못했습니다."
+                switch sr {
+                case .ok(let o): status = 0; raw = o
+                case .failed(let o): raw = o
+                case .cancelled: break
+                }
+                let r: (status: Int32, output: String)? = (status, raw)
                 let output = (r?.output ?? "fsck_fskit을 실행하지 못했습니다.")
-                    .split(separator: "\n")
+                    .split(whereSeparator: \.isNewline)
                     .filter { !$0.hasPrefix("fsck_fskit:") && !$0.hasPrefix("NSPOSIXErrorDomain") && !$0.hasPrefix("completed.") }
                     .map { $0.hasPrefix("NTFS: ") ? String($0.dropFirst(6)) : String($0) }
                     .joined(separator: "\n")
@@ -268,6 +312,221 @@ final class DiskStore: ObservableObject {
             }
         }
         if wasMounted { unmount(d, completion: finish) } else { finish(true) }
+    }
+
+    // MARK: Formatting through Disk Utility
+
+    /// Disk Utility lists file systems from bundles in /Library/Filesystems (FSKit extensions of
+    /// other developers are not offered there). The app carries ntfsdrive.fs, whose formatter
+    /// (newfs_ntfsdrive) StorageKit runs as root, and installs it on request.
+    nonisolated static let installedFormatBundle = URL(fileURLWithPath: "/Library/Filesystems/ntfsdrive.fs")
+    nonisolated static var embeddedFormatBundle: URL {
+        Bundle.main.bundleURL.appendingPathComponent("Contents/Library/Filesystems/ntfsdrive.fs")
+    }
+    nonisolated static let diskUtilityID = "com.apple.DiskUtility"
+
+    enum FormatSupport: Equatable { case missing, outdated, installed }
+    @Published private(set) var formatSupport: FormatSupport = .missing
+    /// The sheet that offers to add NTFS to Disk Utility.
+    @Published var formatSetupShown = false
+    @Published private(set) var installingFormat = false
+
+    nonisolated static func bundleVersion(_ url: URL) -> String? {
+        guard let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist")) as? [String: Any],
+              info["CFBundleIdentifier"] as? String == "com.chowonki.NTFSDrive.fs" else { return nil }
+        return "\(info["CFBundleShortVersionString"] ?? "")-\(info["CFBundleVersion"] ?? "")-\(info["NTFSDriveFormatterHash"] ?? "")"
+    }
+
+    func refreshFormatSupport() {
+        guard let installed = Self.bundleVersion(Self.installedFormatBundle) else { formatSupport = .missing; return }
+        formatSupport = installed == Self.bundleVersion(Self.embeddedFormatBundle) ? .installed : .outdated
+    }
+
+    /// The format buttons: Disk Utility does the erasing; the first time it needs our format added.
+    func formatWithDiskUtility() {
+        refreshFormatSupport()
+        if formatSupport == .installed { Self.openDiskUtility() } else { formatSetupShown = true }
+    }
+
+    nonisolated static func openDiskUtility() {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: diskUtilityID) else { return }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    /// Copies ntfsdrive.fs to /Library/Filesystems (as root) and restarts StorageKit, which reads
+    /// the file system list once per run; then Disk Utility is (re)opened to show "NTFS (NTFS Drive)".
+    func installFormatSupport() {
+        guard !installingFormat else { return }
+        guard Self.bundleVersion(Self.embeddedFormatBundle) != nil else {
+            alert = "앱 안에 디스크 유틸리티용 포맷 도구가 없습니다. 앱을 다시 설치하세요."
+            return
+        }
+        installingFormat = true
+        let src = Self.shellQuote(Self.embeddedFormatBundle.path)
+        // The copy is checked as root, after copying, so what gets installed is our signed bundle.
+        let script = """
+            set -e
+            tmp=$(/usr/bin/mktemp -d /Library/Filesystems/.ntfsdrive-install.XXXXXX)
+            trap '/bin/rm -rf "$tmp"' EXIT
+            /usr/bin/ditto --noqtn \(src) "$tmp/ntfsdrive.fs"
+            /usr/sbin/chown -R root:wheel "$tmp/ntfsdrive.fs"
+            /bin/chmod -R go-w "$tmp/ntfsdrive.fs"
+            /usr/bin/codesign --verify --strict --deep -R='identifier "com.chowonki.NTFSDrive.fs" and anchor apple generic and certificate leaf[subject.OU] = "T998ZQDGUB"' "$tmp/ntfsdrive.fs"
+            /bin/rm -rf /Library/Filesystems/ntfsdrive.fs
+            /bin/mv "$tmp/ntfsdrive.fs" /Library/Filesystems/ntfsdrive.fs
+            # StorageKit is started again on demand and then reads the new list. It is left alone
+            # while it runs a tool (an erase or check for some other app): the new format then
+            # shows up after its next start (at the latest after a restart).
+            if pid=$(/usr/bin/pgrep -x -u root storagekitd) && ! /usr/bin/pgrep -P "$pid" >/dev/null; then
+              /usr/bin/killall -TERM -u root storagekitd || true
+              for i in 1 2 3 4 5 6 7 8 9 10; do /bin/kill -0 $pid 2>/dev/null || break; /bin/sleep 0.5; done
+            fi
+            """
+        Task.detached {
+            // Disk Utility keeps the format list it got at launch, and StorageKit is restarted
+            // below: Disk Utility must be closed first. It refuses to quit while it is working.
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: Self.diskUtilityID) {
+                app.terminate()
+                for _ in 0..<20 where !app.isTerminated { usleep(250_000) }
+                if !app.isTerminated {
+                    await MainActor.run {
+                        self.installingFormat = false
+                        self.formatSetupShown = false
+                        self.alert = "디스크 유틸리티가 작업 중이라 끝낼 수 없습니다. 작업이 끝나면 디스크 유틸리티를 닫고 다시 시도하세요."
+                    }
+                    return
+                }
+            }
+            let r = Self.runPrivileged("exec 2>&1\n" + script,
+                                       prompt: "NTFS Drive가 디스크 유틸리티에 NTFS 포맷을 추가하려고 합니다.")
+            if case .ok = r { Self.openDiskUtility() }
+            await MainActor.run {
+                self.installingFormat = false
+                self.refreshFormatSupport()
+                switch r {
+                case .ok:
+                    self.formatSetupShown = false
+                case .cancelled: break
+                case .failed(let out):
+                    // The sheet goes first: an alert can't be shown over it.
+                    self.formatSetupShown = false
+                    self.alert = "디스크 유틸리티에 NTFS 포맷을 추가하지 못했습니다.\n\(out.trimmingCharacters(in: .whitespacesAndNewlines))"
+                }
+            }
+        }
+    }
+
+    /// `same <device> <key> <value>...` exits (before anything is written) unless every
+    /// `diskutil info` field still has the expected value.
+    nonisolated static let guardFunction = """
+        set -e
+        same() {
+          dev=$1; shift
+          info=$(/usr/sbin/diskutil info -plist "$dev" 2>/dev/null) || { echo "선택한 디스크가 분리되어 작업하지 않았습니다."; exit 3; }
+          while [ $# -gt 1 ]; do
+            v=$(printf '%s' "$info" | /usr/bin/plutil -extract "$1" raw -o - - 2>/dev/null || true)
+            [ "$v" = "$2" ] || { echo "선택한 디스크가 바뀌어 작업하지 않았습니다 ($1)."; exit 3; }
+            shift 2
+          done
+        }
+        # asuser <partition> <command...>: FSKit extensions are enabled per user, so fsck_fskit
+        # must act for the user. Run as root they take the user from SUDO_UID (which
+        # the authorization trampoline does not set); root still opens the device, which needs the app to
+        # have Full Disk Access. Our extension prints "NTFS: " lines once it runs.
+        asuser() {
+          shift
+          if [ "$(/usr/bin/id -u)" != 0 ]; then "$@"; return; fi
+          st=0
+          out=$(/bin/launchctl asuser __UID__ /usr/bin/env SUDO_UID=__UID__ "$@" 2>&1) || st=$?
+          printf '%s\n' "$out"
+          case "$out" in *"NTFS: "*) return $st ;; esac
+          echo "디스크 장치를 열지 못했습니다. 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근 권한에서 NTFS Drive를 켜고, 앱을 다시 연 뒤 시도하세요."
+          exit 1
+        }
+        """.replacingOccurrences(of: "__UID__", with: String(getuid()))
+
+    enum ScriptResult { case ok(String), cancelled, failed(String) }
+
+    /// Runs a script that opens `device`. A physical disk's device needs root (the device nodes
+    /// are root:operator 0640), so unless the user can open the device (a disk image they
+    /// attached) it goes through the standard administrator authorization.
+    nonisolated static func runDeviceScript(_ script: String, device: String, prompt: String) -> ScriptResult {
+        // All output (both streams) of the whole script, in order.
+        let merged = "exec 2>&1\n\(script)"
+        do {
+            if access("/dev/\(device)", W_OK) == 0 {
+                let r = try run("/bin/sh", ["-c", merged])
+                return r.status == 0 ? .ok(r.output) : .failed(r.output)
+            }
+            return runPrivileged(merged, prompt: prompt)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    private typealias ExecuteWithPrivileges = @convention(c) (
+        AuthorizationRef, UnsafePointer<CChar>, AuthorizationFlags,
+        UnsafePointer<UnsafeMutablePointer<CChar>?>, UnsafeMutablePointer<UnsafeMutablePointer<FILE>?>?) -> OSStatus
+
+    /// Runs `script` as root after the standard administrator authorization.
+    ///
+    /// The privileged shell must be our own child: macOS attributes its disk access (Full Disk
+    /// Access, which FSKit checks before opening a physical disk for newfs/fsck) to the
+    /// responsible app. `osascript ... with administrator privileges` runs commands through the
+    /// authtrampoline daemon instead, and that is denied. AuthorizationExecuteWithPrivileges
+    /// starts the setuid trampoline as our child, so the access stays ours.
+    nonisolated static func runPrivileged(_ script: String, prompt: String) -> ScriptResult {
+        var authRef: AuthorizationRef?
+        guard AuthorizationCreate(nil, nil, [], &authRef) == errAuthorizationSuccess, let auth = authRef else {
+            return .failed("관리자 권한을 요청하지 못했습니다.")
+        }
+        defer { AuthorizationFree(auth, [.destroyRights]) }
+        let status: OSStatus = kAuthorizationRightExecute.withCString { right in
+            prompt.withCString { text in
+                var item = AuthorizationItem(name: right, valueLength: 0, value: nil, flags: 0)
+                var promptItem = AuthorizationItem(name: kAuthorizationEnvironmentPrompt, valueLength: strlen(text),
+                                                   value: UnsafeMutableRawPointer(mutating: text), flags: 0)
+                return withUnsafeMutablePointer(to: &item) { ip in
+                    withUnsafeMutablePointer(to: &promptItem) { pp in
+                        var rights = AuthorizationRights(count: 1, items: ip)
+                        var env = AuthorizationEnvironment(count: 1, items: pp)
+                        return AuthorizationCopyRights(auth, &rights, &env,
+                                                       [.interactionAllowed, .extendRights, .preAuthorize], nil)
+                    }
+                }
+            }
+        }
+        if status == errAuthorizationCanceled { return .cancelled }
+        guard status == errAuthorizationSuccess else { return .failed("관리자 인증에 실패했습니다 (\(status)).") }
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "AuthorizationExecuteWithPrivileges") else {
+            return .failed("관리자 권한으로 실행할 수 없습니다.")
+        }
+        let execute = unsafeBitCast(sym, to: ExecuteWithPrivileges.self)
+        // The trampoline reports no exit status, so the outer shell prints it last.
+        let marker = "__NTFSDRIVE_EXIT="
+        let outer = "/bin/sh -c \"$0\"; echo \(marker)$?"
+        var pipe: UnsafeMutablePointer<FILE>?
+        let rc: OSStatus = outer.withCString { o in
+            script.withCString { sc in
+                var argv: [UnsafeMutablePointer<CChar>?] = [strdup("-c"), strdup(o), strdup(sc), nil]
+                defer { argv.forEach { free($0) } }
+                return argv.withUnsafeBufferPointer { execute(auth, "/bin/sh", [], $0.baseAddress!, &pipe) }
+            }
+        }
+        guard rc == errAuthorizationSuccess, let pipe else { return .failed("관리자 권한으로 실행하지 못했습니다 (\(rc)).") }
+        let data = FileHandle(fileDescriptor: fileno(pipe), closeOnDealloc: false).readDataToEndOfFile()
+        fclose(pipe)
+        var output = String(decoding: data, as: UTF8.self)
+        var exit: Int32 = 1
+        if let r = output.range(of: marker, options: .backwards) {
+            exit = Int32(output[r.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1
+            output = String(output[..<r.lowerBound])
+        }
+        return exit == 0 ? .ok(output) : .failed(output)
+    }
+
+    nonisolated static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     // MARK: Disk Arbitration helpers

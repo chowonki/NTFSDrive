@@ -14,6 +14,7 @@ struct NTFSDriveApp: App {
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     store.refreshExtensionState()
                     store.refreshVolumes()
+                    store.refreshFormatSupport()
                 }
         }
         .defaultSize(width: 620, height: 520)
@@ -70,7 +71,26 @@ struct ContentView: View {
         } message: {
             Text(store.alert ?? "")
         }
-        .sheet(item: $store.checkResult) { CheckSheet(result: $0) }
+        .alert("전체 디스크 접근 권한이 필요합니다", isPresented: $store.needsFullDiskAccess) {
+            Button("설정 열기") {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("macOS는 관리자 권한이 있어도 전체 디스크 접근 권한이 있는 앱만 디스크를 직접 검사할 수 있게 합니다. 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근 권한에서 NTFS Drive를 켠 뒤, 앱을 다시 열고 시도하세요. 디스크는 아직 건드리지 않았습니다.")
+        }
+        .sheet(item: $store.checkResult) { ResultSheet(title: "\($0.disk) 검사 결과", ok: $0.ok, summary: $0.summary, output: $0.output) }
+        .sheet(isPresented: $store.formatSetupShown) { FormatSetupSheet() }
+        .toolbar {
+            ToolbarItem {
+                Button { store.formatWithDiskUtility() } label: {
+                    Label("디스크 유틸리티에서 NTFS로 포맷…", systemImage: "externaldrive.badge.plus")
+                }
+                .help("디스크 유틸리티에서 디스크를 NTFS로 포맷")
+            }
+        }
     }
 }
 
@@ -166,6 +186,8 @@ struct DiskRow: View {
         switch disk.driver {
         case .ours where disk.isMounted && disk.isReadOnly:
             return "읽기 전용으로 연결됐습니다. Windows의 ‘빠른 시작’·최대 절전 상태이거나 안전하게 꺼내지 않은 디스크일 수 있습니다. Windows에서 chkdsk 후 ‘시스템 종료’로 끄면 쓸 수 있습니다."
+        case .other(let name) where disk.isThirdParty:
+            return "\(name)이 맡고 있는 디스크입니다. NTFS Drive로 쓰려면 그 앱을 끄거나 지우세요."
         case .other(let name):
             return "\(name)로 연결되어 있습니다. ‘NTFS Drive로 연결’을 누르면 쓸 수 있습니다."
         case .unknown:
@@ -181,7 +203,7 @@ struct DiskRow: View {
                 Button { store.open(disk) } label: { Image(systemName: "folder") }
                     .help("Finder에서 열기").accessibilityLabel("Finder에서 열기")
             }
-            if case .other = disk.driver {
+            if case .other = disk.driver, !disk.isThirdParty {
                 Button("NTFS Drive로 연결") { store.remount(disk) }
             } else if !disk.isMounted, disk.driver == .ours {
                 Button("연결") { store.mount(disk) }
@@ -209,7 +231,11 @@ struct DiskRow: View {
             Button("연결") { store.mount(disk) }
         }
         if !working, disk.driver == .ours { Button("검사") { store.check(disk) }.disabled(store.checking != nil) }
-        if !working, !disk.isInternal { Button("꺼내기") { store.eject(disk) } }
+        if !working, !disk.isInternal {
+            Button("꺼내기") { store.eject(disk) }
+            Divider()
+            Button("디스크 유틸리티에서 다시 포맷…") { store.formatWithDiskUtility() }
+        }
     }
 }
 
@@ -261,25 +287,28 @@ struct Footer: View {
     }
 }
 
-// MARK: - Check result
+// MARK: - Results
 
-struct CheckSheet: View {
+struct ResultSheet: View {
     @Environment(\.dismiss) private var dismiss
-    let result: DiskStore.CheckResult
+    let title: String
+    let ok: Bool
+    let summary: String
+    let output: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(result.disk) 검사 결과").font(.headline)
-                    Text(result.summary).font(.callout).foregroundStyle(.secondary)
+                    Text(title).font(.headline)
+                    Text(summary).font(.callout).foregroundStyle(.secondary)
                 }
             } icon: {
-                Image(systemName: result.ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                    .foregroundStyle(result.ok ? .green : .orange).font(.title)
+                Image(systemName: ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(ok ? .green : .orange).font(.title)
             }
             ScrollView {
-                Text(result.output.isEmpty ? "(출력 없음)" : result.output)
+                Text(output.isEmpty ? "(출력 없음)" : output)
                     .font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -294,5 +323,49 @@ struct CheckSheet: View {
         }
         .padding(20)
         .frame(width: 480)
+    }
+}
+
+// MARK: - Format
+
+/// Offers to add "NTFS (NTFS Drive)" to Disk Utility's formats (once, and after updates).
+struct FormatSetupSheet: View {
+    @EnvironmentObject private var store: DiskStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(store.formatSupport == .outdated ? "디스크 유틸리티의 NTFS 포맷 업데이트" : "디스크 유틸리티에 NTFS 포맷 추가")
+                        .font(.headline)
+                    Text("포맷은 디스크 유틸리티에서 합니다.").font(.callout).foregroundStyle(.secondary)
+                }
+            } icon: {
+                Image(systemName: "externaldrive.badge.plus").font(.title).foregroundStyle(.tint)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(store.formatSupport == .outdated
+                     ? "디스크 유틸리티에 설치된 NTFS 포맷 도구가 이 앱과 버전이 달라 새것으로 바꿉니다."
+                     : "디스크 유틸리티의 포맷 목록에 ‘NTFS (NTFS Drive)’를 추가합니다.")
+                Text("관리자 암호가 필요합니다. 추가한 뒤 디스크 유틸리티가 열리면:")
+                Text("1. 왼쪽에서 외장 디스크를 고르고 ‘지우기’를 누릅니다.\n2. 포맷에서 ‘NTFS (NTFS Drive)’를 고르고 ‘지우기’를 누릅니다.")
+                    .foregroundStyle(.secondary)
+            }
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                if store.installingFormat { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("취소") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(store.formatSupport == .outdated ? "업데이트하고 디스크 유틸리티 열기" : "추가하고 디스크 유틸리티 열기") {
+                    store.installFormatSupport()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(store.installingFormat)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
     }
 }

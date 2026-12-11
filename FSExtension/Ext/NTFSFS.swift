@@ -116,33 +116,70 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, FSMa
     // MARK: Maintenance
 
     /// Disk Arbitration runs a check before every mount. This one is read-only: it confirms the
-    /// volume's core structures load and the root directory reads. It never repairs; a volume
-    /// that isn't safe to write (dirty, hibernated) still mounts, read-only, via the volume's
-    /// own safety checks.
+    /// volume's core structures load and the root directory reads. A volume that isn't safe to
+    /// write (dirty, hibernated) still mounts, read-only, via the volume's own safety checks.
+    ///
+    /// Options (the ones Info.plist's FSCheckOptionSyntax lets fsck_fskit pass on: n, q, y):
+    ///  - "-q": the quick check before mounting. Never writes.
+    ///  - "-n": the full check, read-only (the app's "검사", Disk Utility's verification). Never
+    ///    writes; it says why the volume can't be written to, if it can't, and whether writing
+    ///    could be allowed again.
+    ///  - "-y" without "-n" and without "-q": the full check, and then the one repair there is:
+    ///    the "not cleanly unmounted" mark an interrupted session left is cleared when the
+    ///    check finds no structural problem (`restoreWriteAccess`, which decides and refuses
+    ///    on its own). Only the app's "쓰기 다시 허용" passes it.
+    /// No option at all gets the read-only full check.
+    ///
+    /// The app reads the lines after the verdict ("문제 없음" / "문제 N개 발견") by their
+    /// beginnings (HostLogic.swift), so names from the disk are logged on one line each and
+    /// never after the verdict.
     func startCheck(task: FSTask, options: FSTaskOptions) throws -> Progress {
         guard let r = resource else { throw POSIXError(.ENODEV) }
         let progress = Progress(totalUnitCount: 1)
         let args = options.taskOptions
+        let mode = CheckMode(options: args)
         DispatchQueue.global(qos: .userInitiated).async {
             var failure: (any Error)?
             do {
-                let vol = try NTFSVolume(device: FSKitDevice(r))
+                // Outside a mount there is no FSKit metadata cache to flush (see FSKitDevice).
+                let vol = try NTFSVolume(device: FSKitDevice(r, maintenance: true))
                 _ = try vol.list(try vol.file(MFTRef.root))
-                if !args.contains("-n"), let why = vol.readOnlyReason() { task.logMessage("NTFS: 읽기 전용: \(why)") }
-                // "-q" is the quick check before mounting; anything else gets the full check.
-                if !args.contains("-q") {
-                    task.logMessage("NTFS: \(vol.volumeName.isEmpty ? r.bsdName : vol.volumeName) 검사 (MFT 레코드, 클러스터 비트맵, 디렉터리 인덱스, 링크 수)")
-                    let problems = try vol.check()
-                    for p in problems.prefix(200) { task.logMessage("NTFS: \(p)") }
-                    if problems.count > 200 { task.logMessage("NTFS: … 외 \(problems.count - 200)개") }
-                    task.logMessage(problems.isEmpty ? "NTFS: 문제 없음" : "NTFS: 문제 \(problems.count)개 발견")
-                    log.info("full check \(r.bsdName, privacy: .public): \(problems.count) problems")
-                    if !problems.isEmpty { failure = POSIXError(.EFTYPE) }
+                switch mode {
+                case .quick:
+                    if !args.contains("-n"), let why = vol.writeBlocker() { task.logMessage("NTFS: 읽기 전용: \(Self.korean(why))") }
+                case .full, .repair:
+                    task.logMessage("NTFS: \(Self.oneLine(vol.volumeName.isEmpty ? r.bsdName : vol.volumeName)) 검사 (MFT 레코드, 클러스터 비트맵, 디렉터리 인덱스, 링크 수)")
+                    // On a dirty volume the engine runs the check itself, as part of deciding.
+                    // (Never on a volume that is mounted: its own session keeps the mark set.)
+                    let mounted = Self.isMounted(r.bsdName)
+                    let repair = vol.isDirty && !mounted ? vol.restoreWriteAccess(dryRun: mode != .repair) : nil
+                    let report = try repair?.report ?? vol.checkReport()
+                    for p in report.problems.prefix(200) { task.logMessage("NTFS: \(Self.oneLine(p))") }
+                    if report.problems.count > 200 { task.logMessage("NTFS: … 외 \(report.problems.count - 200)개") }
+                    for p in report.leaks.prefix(50) { task.logMessage("NTFS: 참고(안전함, 공간만 차지): \(Self.oneLine(p))") }
+                    // Only where it matters: Windows leaves such entries itself (hard links).
+                    if repair != nil, !report.staleEntries.isEmpty {
+                        task.logMessage("NTFS: 참고(안전함): 폴더 목록에 적힌 크기·수정 시각이 실제와 다른 파일 \(report.staleEntries.count)개 (내용은 정상이고, \(repair?.outcome == .restored ? "바로잡았습니다" : "‘쓰기 다시 허용’ 때 바로잡습니다"))")
+                    }
+                    task.logMessage(report.problems.isEmpty ? "NTFS: 문제 없음" : "NTFS: 문제 \(report.problems.count)개 발견")
+                    log.info("full check \(r.bsdName, privacy: .public): \(report.problems.count) problems, \(report.leaks.count) leaks")
+                    if !report.problems.isEmpty { failure = POSIXError(.EFTYPE) }
+                    let outcome = mounted && mode == .repair ? WriteAccessRepair.Outcome.refused(.sessionOpen) : repair?.outcome
+                    for line in Self.writeAccessMessages(outcome, repairing: mode == .repair, ours: repair?.markedByThisDriver ?? false) {
+                        task.logMessage(line)
+                    }
+                    if let o = repair?.outcome { log.info("write access \(r.bsdName, privacy: .public): \(String(describing: o), privacy: .public) ours=\(repair?.markedByThisDriver ?? false)") }
+                    // Why the volume can't be written to (as it is now, after a repair). A
+                    // read-only check opens the device read-only: that is not a reason. A
+                    // mounted volume's flag is its own running session's.
+                    if !mounted, let why = vol.writeBlocker(ignoringDevice: mode != .repair) {
+                        task.logMessage("NTFS: 읽기 전용: \(Self.korean(why))")
+                    }
                 }
                 log.info("check \(r.bsdName, privacy: .public) \(args, privacy: .public): ok")
             } catch {
                 log.error("check \(r.bsdName, privacy: .public) failed: \(String(describing: error), privacy: .public)")
-                task.logMessage("NTFS: \(error)")
+                task.logMessage("NTFS: \(Self.oneLine(Self.korean(detail: "\(error)")))")
                 if case NTFSError.corrupt = error {
                     // Damaged structures are a finding, not a failure to run the check.
                     task.logMessage("NTFS: 문제 1개 발견")
@@ -150,11 +187,122 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, FSMa
                 } else {
                     failure = POSIXError(.EIO)
                 }
+                // (No verdict line when the check could not run: the app then shows the error.)
+                if mode == .repair { task.logMessage("NTFS: 쓰기 다시 허용 안 함: 검사를 끝내지 못했습니다. 아무것도 바꾸지 않았습니다.") }
             }
             progress.completedUnitCount = 1
             task.didComplete(error: failure)
         }
         return progress
+    }
+
+    /// What a check may do, from fsck's options. Anything that asks for a read-only or quick
+    /// check wins over "-y".
+    enum CheckMode: Equatable {
+        case quick, full, repair
+
+        init(options: [String]) {
+            if options.contains("-q") { self = .quick }
+            else if options.contains("-y") && !options.contains("-n") { self = .repair }
+            else { self = .full }
+        }
+    }
+
+    /// Whether a volume of the device is mounted now (by its name in the mount table).
+    static func isMounted(_ bsdName: String) -> Bool {
+        var list: UnsafeMutablePointer<statfs>?
+        let n = getmntinfo_r_np(&list, MNT_NOWAIT)
+        guard n > 0, let list else { return false }
+        defer { free(list) }
+        for i in 0..<Int(n) {
+            let from = withUnsafeBytes(of: list[i].f_mntfromname) { raw in
+                String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
+            }
+            if from == bsdName || from.hasSuffix("/" + bsdName) || from.contains("/" + bsdName + "/") { return true }
+        }
+        return false
+    }
+
+    /// Text from the disk (labels, file names in findings) on one line: the app reads the
+    /// output line by line.
+    static func oneLine(_ s: String) -> String {
+        String(String.UnicodeScalarView(s.unicodeScalars.map { $0.properties.generalCategory == .control
+            || $0.properties.generalCategory == .lineSeparator || $0.properties.generalCategory == .paragraphSeparator ? " " : $0 }))
+    }
+
+    /// Why a volume is read-only, for the user.
+    static func korean(_ why: WriteBlocker) -> String {
+        switch why {
+        case .deviceReadOnly: return "디스크가 쓰기 금지 상태입니다."
+        case .notCleanlyUnmounted: return "‘안전하게 꺼내지 않음’ 표시가 남아 있습니다."
+        case .hibernated: return "Windows가 최대 절전 또는 ‘빠른 시작’ 상태입니다. Windows에서 ‘시스템 종료’로 완전히 끈 뒤 다시 연결하세요."
+        case .journal(let p): return korean(p)
+        }
+    }
+
+    static func korean(_ p: JournalProblem) -> String {
+        switch p {
+        case .unreadable: return "Windows 저널($LogFile)을 읽을 수 없습니다."
+        case .chkdskMarker: return "chkdsk가 Windows 저널($LogFile)에 끝내지 않은 표시를 남겼습니다. Windows에서 디스크를 먼저 열어 주세요."
+        case .unknownFormat, .damaged: return "Windows 저널($LogFile)이 손상됐거나 알 수 없는 형식입니다. Windows에서 디스크를 열고 안전하게 꺼내세요."
+        case .unfinished: return "Windows 저널($LogFile)에 끝나지 않은 변경이 남아 있습니다. Windows에서 디스크를 열고 안전하게 꺼내세요(또는 ‘시스템 종료’)."
+        }
+    }
+
+    /// An engine error text (`NTFSError.description`) with its leading words in Korean; what
+    /// follows names the structure and stays as it is.
+    static func korean(detail: String) -> String {
+        for (en, ko) in [("I/O error: ", "입출력 오류: "), ("corrupt volume: ", "손상된 구조: "), ("read-only: ", "읽기 전용: "),
+                         ("unsupported: ", "지원하지 않는 형식: ")] where detail.hasPrefix(en) {
+            return ko + detail.dropFirst(en.count)
+        }
+        switch detail {
+        case "not an NTFS volume": return "NTFS 볼륨이 아닙니다"
+        case "no space left": return "남은 공간이 없습니다"
+        case "the dirty flag is still set after writing": return "쓴 뒤에도 표시가 남아 있습니다"
+        default: return detail
+        }
+    }
+
+    /// The lines telling what became of the dirty mark, each beginning with one of the phrases
+    /// the app looks for (HostLogic.swift): "쓰기 다시 허용: 완료", "쓰기 다시 허용 가능",
+    /// "쓰기 다시 허용: 필요 없음", "쓰기 다시 허용 안 함: " (a repair that was refused),
+    /// "쓰기 다시 허용 불가: " (a read-only check telling why it would be refused) and
+    /// "쓰기 다시 허용 확인 필요: " (the outcome is not known).
+    /// `ours`: the mark is proven to be this driver's (`WriteAccessRepair.markedByThisDriver`).
+    static func writeAccessMessages(_ outcome: WriteAccessRepair.Outcome?, repairing: Bool, ours: Bool = false) -> [String] {
+        guard let outcome else {
+            return repairing ? ["NTFS: 쓰기 다시 허용: 필요 없음 — ‘안전하게 꺼내지 않음’ 표시가 없습니다. 아무것도 바꾸지 않았습니다."] : []
+        }
+        // Without this driver's own mark nobody can tell who set the flag.
+        let origin = ours ? "" : " (이 표시를 NTFS Drive가 남겼다는 기록은 없습니다. 이전 버전의 NTFS Drive나 다른 NTFS 드라이버를 쓰다 남았을 수 있고, Windows가 검사를 요청해 둔 표시였을 수도 있습니다.)"
+        switch outcome {
+        case .notNeeded:
+            return repairing ? ["NTFS: 쓰기 다시 허용: 필요 없음 — ‘안전하게 꺼내지 않음’ 표시가 없습니다. 아무것도 바꾸지 않았습니다."] : []
+        case .possible:
+            return ["NTFS: 쓰기 다시 허용 가능: ‘안전하게 꺼내지 않음’ 표시가 남아 있고 구조 문제는 찾지 못했습니다. NTFS Drive 앱의 ‘쓰기 다시 허용’으로 지울 수 있습니다." + origin]
+        case .restored:
+            return ["NTFS: 쓰기 다시 허용: 완료 — ‘안전하게 꺼내지 않음’ 표시를 지웠습니다. 다시 연결하면 쓸 수 있습니다." + origin]
+        case .uncertain(let detail):
+            return ["NTFS: 쓰기 다시 허용 확인 필요: 표시를 지우다 오류가 났고 되돌리지도 못했습니다 (\(oneLine(korean(detail: detail)))). 표시가 지워졌는지 알 수 없습니다. 디스크 연결 상태를 확인한 뒤 다시 연결해 보세요."]
+        case .refused(let why):
+            let no = repairing ? "NTFS: 쓰기 다시 허용 안 함: " : "NTFS: 쓰기 다시 허용 불가: "
+            let unchanged = repairing ? " 아무것도 바꾸지 않았습니다." : ""
+            switch why {
+            case .deviceReadOnly: return [no + "디스크가 쓰기 금지 상태로 열렸습니다." + unchanged]
+            case .sessionOpen: return [no + "볼륨이 연결되어 있습니다. 연결 해제한 뒤 다시 시도하세요." + unchanged]
+            case .hibernated: return [no + korean(WriteBlocker.hibernated) + unchanged]
+            case .windowsJournal(let p): return [no + korean(p) + unchanged]
+            case .markedByWindows:
+                return [no + "‘안전하게 꺼내지 않음’ 표시가 남은 뒤 Windows가 이 디스크를 연 흔적(Windows 저널)이 있습니다. Windows에서 chkdsk /f로 고치세요." + unchanged]
+            case .checkFailed(let detail):
+                return [no + "검사를 끝내지 못했습니다 (\(oneLine(korean(detail: detail)))). Windows에서 chkdsk /f로 고치세요." + unchanged]
+            case .problemsFound:
+                return [no + "구조 문제가 있습니다. Windows에서 chkdsk /f로 고치세요." + unchanged]
+            case .writeFailed(let detail):
+                return [no + "디스크에 쓰지 못했습니다 (\(oneLine(korean(detail: detail)))). ‘안전하게 꺼내지 않음’ 표시는 그대로 남아 있습니다. 디스크 연결 상태를 확인하세요."]
+            }
+        }
     }
 
     /// `newfs_fskit -t ntfsdrive [-v label] device`: writes a new, empty NTFS volume.
@@ -313,9 +461,28 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
     /// be resumed, however many other listings run meanwhile.
     private let cookies: DirectoryCookies
     private let root: NTFSItem
+    /// Why this mount refuses changes (nil: it takes them), as it was when the volume was
+    /// loaded: once a session of this mount writes, the dirty flag is its own.
+    let writeBlocker: WriteBlocker?
+    /// The app asks for this extended attribute of the root directory to learn `writeBlocker`
+    /// (HostLogic.writeBlockAttribute): a volume that only fails each change with EROFS looks
+    /// read-write in the mount table. It is not stored and not listed.
+    static let writeBlockAttribute = "com.chowonki.NTFSDrive.write-block"
+
+    /// The attribute's value.
+    static func writeBlockCode(_ why: WriteBlocker?) -> String {
+        switch why {
+        case nil: return "none"
+        case .deviceReadOnly: return "device"
+        case .notCleanlyUnmounted: return "dirty"
+        case .hibernated: return "hibernated"
+        case .journal: return "journal"
+        }
+    }
 
     init(ntfs: NTFSVolume, serial: UInt64) {
         self.ntfs = ntfs
+        writeBlocker = ntfs.writeBlocker()
         cookies = DirectoryCookies(sortKey: { [unowned ntfs] in ntfs.collationKey($0) })
         root = NTFSItem(record: MFTRef.root, sequence: 0, isDirectory: true, parent: MFTRef.root)
         let name = ntfs.volumeName.isEmpty ? "NTFS" : ntfs.volumeName
@@ -358,7 +525,12 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         let ro = !dir && f.fileAttributes & FileAttr.readOnly != 0
         a.type = link ? .symlink : dir ? .directory : .file
         a.mode = link ? UInt32(S_IFLNK | 0o755) : dir ? UInt32(S_IFDIR | 0o755) : UInt32(S_IFREG | (ro ? 0o444 : 0o644))
-        a.linkCount = dir ? 2 : UInt32(max(1, f.fileNames.filter { $0.namespace != 2 }.count))
+        // Hard links: the file's names (a Win32 name and its DOS alias count once).
+        let names = f.fileNames.filter { $0.namespace != 2 }
+        a.linkCount = dir ? 2 : UInt32(max(1, names.count))
+        // A file reached through a name that is gone meanwhile (another link was removed or
+        // renamed) reports a directory it still has a name in.
+        let parent = names.isEmpty || names.contains { $0.parentRecord == parent } ? parent : names[0].parentRecord
         a.uid = getuid()
         a.gid = getgid()
         if link {
@@ -387,7 +559,7 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         c.supportsPersistentObjectIDs = true
         c.supports64BitObjectIDs = true
         c.supportsSymbolicLinks = true
-        c.supportsHardLinks = false
+        c.supportsHardLinks = true
         c.supportsHiddenFiles = true
         c.supports2TBFiles = true
         c.supportsSparseFiles = true
@@ -424,8 +596,8 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         return r
     }
 
-    /// Hard links can't be made here (files from Windows may still have several names).
-    var maximumLinkCount: Int { 1 }
+    /// Hard links: a file holds up to 1024 names (the NTFS limit).
+    var maximumLinkCount: Int { NTFSVolume.maximumLinkCount }
     /// NTFS sizes are 64-bit. Without this, pathconf(_PC_FILESIZEBITS) is 0 and Finder refuses
     /// to copy files over 4 GB onto the volume.
     var maximumFileSizeInBits: Int { 64 }
@@ -737,7 +909,16 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
 
     func createLink(to item: FSItem, named name: FSFileName, inDirectory directory: FSItem,
                     replyHandler: @escaping (FSFileName?, (any Error)?) -> Void) {
-        replyHandler(nil, POSIXError(.ENOTSUP))
+        guard let dir = directory as? NTFSItem, let it = item as? NTFSItem else { return replyHandler(nil, POSIXError(.ENOENT)) }
+        // Files only (and file symbolic links, which are files here): a directory has one name.
+        guard !it.isDirectory else { return replyHandler(nil, POSIXError(.EPERM)) }
+        do {
+            let s = try Self.name(name)
+            try ntfs.link(record: it.record, sequence: it.sequence, to: dir.record, name: s)
+            replyHandler(FSFileName(string: s), nil)
+        } catch {
+            replyHandler(nil, posix(error))
+        }
     }
 
     func readSymbolicLink(_ item: FSItem, replyHandler: @escaping (FSFileName?, (any Error)?) -> Void) {
@@ -825,6 +1006,9 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
 
     func getXattr(named name: FSFileName, of item: FSItem, replyHandler: @escaping (Data?, (any Error)?) -> Void) {
         guard let it = item as? NTFSItem, let n = name.string else { return replyHandler(nil, POSIXError(.EINVAL)) }
+        if it.record == MFTRef.root, n == Self.writeBlockAttribute {
+            return replyHandler(Data(Self.writeBlockCode(writeBlocker).utf8), nil)
+        }
         do {
             // Read under the engine lock by record: a snapshot taken first could name clusters
             // a concurrent setxattr freed and another write reused.
@@ -840,6 +1024,8 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
     func setXattr(named name: FSFileName, to value: Data?, on item: FSItem, policy: FSVolume.SetXattrPolicy,
                   replyHandler: @escaping ((any Error)?) -> Void) {
         guard let it = item as? NTFSItem, let n = name.string else { return replyHandler(POSIXError(.EINVAL)) }
+        // The app's read-only question (see `writeBlockAttribute`) is never stored.
+        if n == Self.writeBlockAttribute { return replyHandler(POSIXError(.EPERM)) }
         do {
             switch policy {
             case .delete:

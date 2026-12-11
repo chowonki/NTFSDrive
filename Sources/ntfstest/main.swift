@@ -9,8 +9,8 @@ import NTFSCore
 
 struct TestFailure: Error, CustomStringConvertible { let description: String }
 
-func expect(_ condition: Bool, _ message: @autoclosure () -> String) throws {
-    if !condition { throw TestFailure(description: message()) }
+func expect(_ condition: Bool, _ message: @autoclosure () throws -> String) throws {
+    if !condition { throw TestFailure(description: try message()) }
 }
 
 let workDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["NTFSTEST_DIR"] ?? NSTemporaryDirectory())
@@ -73,6 +73,12 @@ scenarios += macSupportScenarios   // MacSupport.swift: links, extended attribut
 scenarios += fixesScenarios   // Fixes.swift: second review round (sparse moves, surrogates, $Secure blocks, damage)
 scenarios += baseRoomScenarios   // BaseRoom.swift: a full base record makes room instead of ENOSPC/ENAMETOOLONG
 scenarios += atomicityScenarios   // Atomicity.swift: index changes on a full volume, attribute order and instances, stale reads
+scenarios += hardLinkScenarios   // HardLinks.swift: hard links (several names per file), their removal and renaming
+scenarios += sparseScenarios   // Sparse.swift: writing sparse files (holes filled, grown, cut, fragmented, full volume)
+scenarios += compressedScenarios   // Compressed.swift: writing NTFS-compressed (LZNT1) files, the compressor, its layouts
+scenarios += wofScenarios   // WOF.swift: reading WOF-compressed files (compact /exe), the XPRESS and LZX decoders
+scenarios += review5Scenarios   // Review5.swift: links beside an 8.3 alias, placeholder names, sparse to compressed, runlists growing in the middle
+scenarios += writeAccessScenarios   // WriteAccess.swift: clearing the dirty flag of an interrupted session, only when safe
 if let code = robustnessChildMain() { exit(code) }   // a crash-isolated child operation
 
 setvbuf(stdout, nil, _IOLBF, 0)   // keep order with the output of child processes

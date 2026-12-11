@@ -7,26 +7,21 @@ APP=$1 VER=$2 OUT=$3
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 ROOT="$STAGE/root"
-mkdir -p "$ROOT/Applications" "$ROOT/Library/Filesystems"
-ditto "$APP" "$ROOT/Applications/NTFS Drive.app"
+SCRIPTS="$STAGE/scripts"
+mkdir -p "$ROOT/Library/Filesystems" "$STAGE/app"
 ditto "$APP/Contents/Library/Filesystems/ntfsdrive.fs" "$ROOT/Library/Filesystems/ntfsdrive.fs"
-pkgbuild --quiet --analyze --root "$ROOT" "$STAGE/components.plist"
-# Always to /Applications (never "upgrade" a stray copy found elsewhere, e.g. a build folder).
-/usr/bin/python3 - "$STAGE/components.plist" <<'PY'
-import plistlib, sys
-p = sys.argv[1]
-items = plistlib.load(open(p, "rb"))
-def fix(xs):
-    for x in xs:
-        x["BundleIsRelocatable"] = False
-        # Lay down exactly this version, also over a newer copy (reinstall/downgrade).
-        x["BundleIsVersionChecked"] = False
-        x["BundleOverwriteAction"] = "upgrade"
-        fix(x.get("ChildBundles", []))
-fix(items)
-plistlib.dump(items, open(p, "wb"))
-PY
-pkgbuild --quiet --root "$ROOT" --component-plist "$STAGE/components.plist" --scripts Installer/scripts \
+# Launch Services registers an app again at every launch while the bundle's modification time is
+# less than 5 minutes before its registration, and every re-registration kills the running file
+# system extension (mounted volumes go empty). Installer touches and registers every app bundle
+# of a payload after the scripts have run, and once installed macOS's app protection refuses
+# changes to the bundle. So the app is not in the payload: it travels as an archive next to the
+# scripts, with a modification time in the past, and postinstall unpacks and registers it once.
+ditto "$APP" "$STAGE/app/NTFS Drive.app"
+touch -t 202601010000 "$STAGE/app/NTFS Drive.app"
+ditto Installer/scripts "$SCRIPTS"
+/usr/bin/tar -cpf "$SCRIPTS/app.tar" -C "$STAGE/app" "NTFS Drive.app"
+printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><array/></plist>\n' > "$STAGE/components.plist"
+pkgbuild --quiet --root "$ROOT" --component-plist "$STAGE/components.plist" --scripts "$SCRIPTS" \
   --identifier com.chowonki.NTFSDrive --version "$VER" --ownership recommended --install-location / "$STAGE/app.pkg"
 productbuild --quiet --distribution Installer/Distribution.xml --resources Installer/Resources \
   --package-path "$STAGE" --sign "Developer ID Installer: wonki cho (T998ZQDGUB)" --timestamp "$OUT"

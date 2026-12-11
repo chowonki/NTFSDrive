@@ -128,6 +128,8 @@ struct AttrRecord {
     /// compressed or sparse attribute's header is 0x48 bytes, with its compressed size at 0x40).
     var mappingPairsOffset: Int = 0
     var nameOffset: Int = 0
+    /// The field at 0x40 of the long header (bytes actually allocated), when the record has one.
+    var compressedSize: UInt64? = nil
     var record: UInt64 = 0          // MFT record holding it
     var offset: Int = 0              // byte offset inside that record
     var length: Int = 0              // length of the attribute record
@@ -154,14 +156,20 @@ public struct Attribute {
     /// The base record of the file the attribute belongs to (fragments may live in its
     /// extension records).
     var owner: UInt64 = 0
-    /// Set when the stored bytes are not the file's contents (e.g. the unnamed $DATA of a WOF,
-    /// dedup or cloud placeholder): reading fails with EIO instead of returning them.
+    /// Set when the stored bytes are not the file's contents (e.g. the unnamed $DATA of a dedup
+    /// or cloud placeholder, or of a WOF-compressed file whose stream can't be used): reading
+    /// fails with EIO instead of returning them.
     public var unavailableReason: String? = nil
+    /// Set on the unnamed $DATA of a file compressed by the Windows Overlay Filter: its
+    /// contents are read from the file's WofCompressedData stream (WOF.swift).
+    var wof: WOFSource? = nil
 
     public var isCompressed: Bool { flags & 0x0001 != 0 }
     public var isEncrypted: Bool { flags & 0x4000 != 0 }
     public var isSparse: Bool { flags & 0x8000 != 0 }
     public var size: UInt64 { nonResident ? dataSize : UInt64(value.count) }
+    /// Clusters the attribute really occupies (holes of a sparse attribute don't count).
+    public var allocatedClusters: Int64 { runs.reduce(Int64(0)) { $0 + ($1.lcn == nil ? 0 : $1.length) } }
     public var nameString: String { String(utf16Units: name) }
 }
 
@@ -285,6 +293,9 @@ struct MFTRecord {
                 guard mpOfs < len else { throw NTFSError.corrupt("mapping pairs offset") }
                 a.mappingPairsOffset = mpOfs
                 a.nameOffset = nameOfs
+                if a.flags & 0x80FF != 0, mpOfs >= 0x48, len >= 0x48, nameLen == 0 || nameOfs >= 0x48 {
+                    a.compressedSize = bytes.u64(p + 0x40)
+                }
                 a.runs = try Runlist.decode(bytes, from: p + mpOfs, to: p + len, startVCN: a.lowestVCN)
             } else {
                 guard len >= 0x18 else { throw NTFSError.corrupt("resident header") }

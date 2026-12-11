@@ -57,8 +57,18 @@ public struct NTFSFile {
     public var size: UInt64 { isDirectory ? 0 : (data?.size ?? 0) }
     public var allocatedSize: UInt64 {
         guard let d = data else { return 0 }
-        return d.nonResident ? d.allocatedSize : UInt64((d.value.count + 7) / 8 * 8)
+        guard d.nonResident else { return UInt64((d.value.count + 7) / 8 * 8) }
+        // The size on disk of a sparse file leaves out its holes (as Windows reports it).
+        // A WOF-compressed file occupies its compressed stream.
+        if let w = d.wof {
+            let s = w.stream
+            return s.nonResident ? UInt64(s.allocatedClusters) * UInt64(clusterSize) : UInt64((s.value.count + 7) / 8 * 8)
+        }
+        if d.isSparse || d.isCompressed, clusterSize > 0 { return UInt64(d.allocatedClusters) * UInt64(clusterSize) }
+        return d.allocatedSize
     }
+    /// The volume's cluster size (0 when the file was not loaded through a volume).
+    var clusterSize: Int = 0
     /// The tag of a non-resident $REPARSE_POINT, read when the file was loaded.
     var nonResidentReparseTag: UInt32? = nil
 
@@ -93,7 +103,12 @@ public final class NTFSVolume {
     public private(set) var ntfsVersion: (UInt8, UInt8) = (0, 0)
     public internal(set) var volumeFlags: UInt16 = 0
     var writing = false
+    /// The WOF chunks decompressed last (WOF.swift).
+    var wofCache: [WOFCachedChunk] = []
     var logReset = false
+    /// Whether $Volume's record is written with the session mark (Writer.swift): set while a
+    /// session of this object has the dirty flag set.
+    var sessionMark = false
     var allocHint: Int64 = 0
     var mirrorCountStore: Int?
     /// Directory entries whose duplicated sizes/times must be refreshed: dir record → child records.
@@ -229,13 +244,21 @@ public final class NTFSVolume {
         }
         var f = NTFSFile(record: n, sequence: base.sequence, linkCount: base.linkCount, isDirectory: base.isDirectory,
                          attributes: attrs, hasAttributeList: listRec != nil, extensionRecords: extensions)
+        f.clusterSize = clusterSize
         if let r = f.attribute(.reparsePoint), r.nonResident {
             // Placeholders (cloud files, WOF …) may keep their reparse data out of the record.
             if let b = try? read(r, offset: 0, count: 4), b.count == 4 { f.nonResidentReparseTag = b.u32(0) }
         }
-        if !f.isDirectory, let tag = f.reparseTag, let why = Self.placeholderReason(tag: tag, file: f, clusterSize: clusterSize),
+        if !f.isDirectory, let tag = f.reparseTag,
            let i = f.attributes.firstIndex(where: { $0.type == AttrType.data.rawValue && $0.name.isEmpty }) {
-            f.attributes[i].unavailableReason = why
+            if tag == ReparseTag.wof {
+                // Compressed by the Windows Overlay Filter: read through its compressed stream.
+                // One this engine can't read (damaged, data in a WIM file) stays unreadable.
+                do { f.attributes[i].wof = try wofSource(f) }
+                catch { f.attributes[i].unavailableReason = Self.wofReason(tag, "\(error)") }
+            } else if let why = Self.placeholderReason(tag: tag, file: f, clusterSize: clusterSize) {
+                f.attributes[i].unavailableReason = why
+            }
         }
         return f
     }
@@ -300,10 +323,15 @@ public final class NTFSVolume {
         }
     }
 
+    static func wofReason(_ tag: UInt32, _ why: String) -> String {
+        "Windows-compressed file (WOF/CompactOS, reparse tag \(String(format: "0x%08X", tag))) that can't be read: \(why)"
+    }
+
     /// Why a file's unnamed $DATA does not hold its contents, judged by its reparse tag (nil:
-    /// the data is the file's own). WOF-compressed, deduplicated, HSM/tiered and not yet
-    /// downloaded cloud files keep a sparse or empty stand-in there; returning it would hand out
-    /// zeros as if they were the file.
+    /// the data is the file's own). Deduplicated, HSM/tiered and not yet downloaded cloud files
+    /// keep a sparse or empty stand-in there; returning it would hand out zeros as if they were
+    /// the file. (WOF-compressed files keep one too; `file(_:)` sets those up to be read from
+    /// their compressed stream instead.)
     static func placeholderReason(tag: UInt32, file f: NTFSFile, clusterSize: Int) -> String? {
         let hex = String(format: "0x%08X", tag)
         // Name surrogates (symbolic links, junctions) have no data of their own.
@@ -323,7 +351,7 @@ public final class NTFSVolume {
             return dehydrated ? "cloud file that is not downloaded (reparse tag \(hex))" : nil
         }
         switch tag {
-        case 0x8000_0017: return "Windows-compressed file (WOF/CompactOS, reparse tag \(hex)); decompress it in Windows (compact /u)"
+        case ReparseTag.wof: return wofReason(tag, "not set up for reading")
         case 0x8000_0013: return "deduplicated file (reparse tag \(hex)); its data is in the dedup chunk store"
         default: return "file whose data is stored outside this volume (reparse tag \(hex))"
         }
@@ -396,6 +424,7 @@ public final class NTFSVolume {
         guard offset < size, count > 0 else { return [] }
         if let why = a.unavailableReason { throw NTFSError.io(why) }
         let n = Int(min(UInt64(count), size - offset))
+        if let w = a.wof { return try readWOF(a, w, offset: offset, count: n) }
         if !a.nonResident { return Array(a.value[Int(offset)..<Int(offset) + n]) }
         if a.isEncrypted { throw NTFSError.unsupported("encrypted file (EFS)") }
         if a.isCompressed && a.compressionUnit > 0 { return try readCompressed(a, offset: offset, count: n) }
@@ -413,36 +442,23 @@ public final class NTFSVolume {
         guard a.compressionUnit <= 8, (1 << a.compressionUnit) * clusterSize <= 16 << 20 else {
             throw NTFSError.corrupt("compression unit \(a.compressionUnit)")
         }
-        let unitClusters = 1 << a.compressionUnit
-        let unitBytes = unitClusters * clusterSize
+        let unitBytes = (1 << a.compressionUnit) * clusterSize
         var out = [UInt8]()
         out.reserveCapacity(count)
         var pos = offset
         let end = offset + UInt64(count)
-        while pos < end {
+        // Bytes past the initialized size read as zeros, whatever the clusters hold.
+        let initEnd = min(end, max(offset, a.initializedSize))
+        while pos < initEnd {
             let unit = pos / UInt64(unitBytes)
             let unitStart = unit * UInt64(unitBytes)
-            let firstVCN = Int64(unit) * Int64(unitClusters)
-            // Count allocated clusters in this unit.
-            var allocated = 0
-            for r in a.runs where r.lcn != nil {
-                let s = max(r.vcn, firstVCN), e = min(r.vcn + r.length, firstVCN + Int64(unitClusters))
-                if e > s { allocated += Int(e - s) }
-            }
-            var unitData: [UInt8]
-            if allocated == 0 {
-                unitData = [UInt8](repeating: 0, count: unitBytes)
-            } else if allocated == unitClusters {
-                unitData = try readNonResident(a, offset: unitStart, count: unitBytes)
-            } else {
-                let raw = try readNonResident(a, offset: unitStart, count: allocated * clusterSize)
-                unitData = LZNT1.decompress(raw, outputSize: unitBytes)
-            }
+            let unitData = try compressedUnitData(a, unit: Int64(unit))
             let from = Int(pos - unitStart)
-            let take = min(unitBytes - from, Int(end - pos))
+            let take = min(unitBytes - from, Int(initEnd - pos))
             out += unitData[from..<from + take]
             pos += UInt64(take)
         }
+        if out.count < count { out += [UInt8](repeating: 0, count: count - out.count) }
         return out
     }
 

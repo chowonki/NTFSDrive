@@ -45,4 +45,7 @@ if [ -n "$done_ids" ]; then
   ( umask 077; for d in $done_ids; do echo "$d"; done > "$STATE" ) || echo "NTFS Drive 설치: 다시 연결할 디스크 목록을 적지 못했습니다."
 fi
 /usr/bin/pkill -x "NTFS Drive" 2>/dev/null || true
+# 패키지는 앱을 번들이 아닌 일반 파일로 풀어 놓으므로(build-installer.sh 참고) 예전 판의 파일이
+# 남지 않게 먼저 지운다 (남으면 새 앱의 코드 서명이 깨진다).
+/bin/rm -rf "/Applications/NTFS Drive.app" "/Library/Filesystems/ntfsdrive.fs"
 exit 0

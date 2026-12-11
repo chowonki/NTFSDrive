@@ -214,7 +214,9 @@ extension NTFSVolume {
 
     private func longName(of ref: UInt64, in parent: UInt64) throws -> DirEntry {
         let f = try file(MFTRef.record(ref))
-        guard let fn = f.fileNames.first(where: { $0.namespace != 2 && $0.parentRecord == parent }) else { throw NTFSError.notFound }
+        // The alias pairs with the Win32 name; a file with hard links may have other names here.
+        let here = f.fileNames.filter { $0.namespace != 2 && $0.parentRecord == parent }
+        guard let fn = here.first(where: { $0.namespace == 1 }) ?? here.first else { throw NTFSError.notFound }
         return DirEntry(reference: ref, fileName: fn)
     }
 

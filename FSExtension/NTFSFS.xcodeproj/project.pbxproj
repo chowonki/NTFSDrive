@@ -28,6 +28,11 @@
 		B1C2D3E4F5A600000000004C = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A600000000004B; };
 		B1C2D3E4F5A600000000004E = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A600000000004D; };
 		B1C2D3E4F5A6000000000050 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A600000000004F; };
+		B1C2D3E4F5A6000000000052 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000051; };
+		B1C2D3E4F5A6000000000054 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000053; };
+		B1C2D3E4F5A6000000000056 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000055; };
+		B1C2D3E4F5A6000000000058 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000057; };
+		B1C2D3E4F5A600000000005A = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000059; };
 		B1C2D3E4F5A600000000000D = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A600000000000C; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 
 		B1C2D3E4F5A600000000001B = {isa = PBXContainerItemProxy; containerPortal = B1C2D3E4F5A6000000000001; proxyType = 1; remoteGlobalIDString = B1C2D3E4F5A600000000000F; remoteInfo = NTFSFS; };
@@ -49,21 +54,26 @@
 		B1C2D3E4F5A600000000002D = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AttrList.swift"; sourceTree = "<group>"; };
 		B1C2D3E4F5A600000000002F = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Bytes.swift"; sourceTree = "<group>"; };
 		B1C2D3E4F5A6000000000031 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Check.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A6000000000033 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Device.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A6000000000035 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FileOps.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A6000000000037 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Format.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A6000000000039 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Index.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A600000000003B = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "IndexWriter.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A600000000003D = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LZNT1.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A600000000003F = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacSupport.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A6000000000041 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Names.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A6000000000043 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Records.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A6000000000045 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Reparse.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A6000000000047 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Security.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A6000000000049 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Streams.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A600000000004B = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Structures.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A600000000004D = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Volume.swift"; sourceTree = "<group>"; };
-		B1C2D3E4F5A600000000004F = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Writer.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000033 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Compressed.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000035 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Device.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000037 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FileOps.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000039 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Format.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A600000000003B = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Index.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A600000000003D = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "IndexWriter.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A600000000003F = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LZNT1.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000041 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LZX.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000043 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MacSupport.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000045 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Names.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000047 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Records.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000049 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Reparse.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A600000000004B = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Security.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A600000000004D = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sparse.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A600000000004F = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Streams.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000051 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Structures.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000053 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Volume.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000055 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WOF.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000057 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Writer.swift"; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000059 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Xpress.swift"; sourceTree = "<group>"; };
 		B1C2D3E4F5A6000000000017 = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
 		B1C2D3E4F5A6000000000018 = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A6000000000017; };
 		B1C2D3E4F5A6000000000007 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -80,7 +90,7 @@
 		B1C2D3E4F5A6000000000003 = {isa = PBXGroup; children = ( B1C2D3E4F5A600000000000B, B1C2D3E4F5A600000000000C, ); name = Products; sourceTree = "<group>"; };
 		B1C2D3E4F5A6000000000004 = {isa = PBXGroup; children = ( B1C2D3E4F5A6000000000025, B1C2D3E4F5A6000000000027, B1C2D3E4F5A6000000000029, B1C2D3E4F5A6000000000017, B1C2D3E4F5A6000000000007, B1C2D3E4F5A600000000000A, ); path = Host; sourceTree = "<group>"; };
 		B1C2D3E4F5A6000000000005 = {isa = PBXGroup; children = ( B1C2D3E4F5A600000000002B, B1C2D3E4F5A6000000000008, B1C2D3E4F5A6000000000009, ); path = Ext; sourceTree = "<group>"; };
-		B1C2D3E4F5A6000000000006 = {isa = PBXGroup; children = ( B1C2D3E4F5A600000000002D, B1C2D3E4F5A600000000002F, B1C2D3E4F5A6000000000031, B1C2D3E4F5A6000000000033, B1C2D3E4F5A6000000000035, B1C2D3E4F5A6000000000037, B1C2D3E4F5A6000000000039, B1C2D3E4F5A600000000003B, B1C2D3E4F5A600000000003D, B1C2D3E4F5A600000000003F, B1C2D3E4F5A6000000000041, B1C2D3E4F5A6000000000043, B1C2D3E4F5A6000000000045, B1C2D3E4F5A6000000000047, B1C2D3E4F5A6000000000049, B1C2D3E4F5A600000000004B, B1C2D3E4F5A600000000004D, B1C2D3E4F5A600000000004F, ); name = NTFSCore; path = ../Sources/NTFSCore; sourceTree = "<group>"; };
+		B1C2D3E4F5A6000000000006 = {isa = PBXGroup; children = ( B1C2D3E4F5A600000000002D, B1C2D3E4F5A600000000002F, B1C2D3E4F5A6000000000031, B1C2D3E4F5A6000000000033, B1C2D3E4F5A6000000000035, B1C2D3E4F5A6000000000037, B1C2D3E4F5A6000000000039, B1C2D3E4F5A600000000003B, B1C2D3E4F5A600000000003D, B1C2D3E4F5A600000000003F, B1C2D3E4F5A6000000000041, B1C2D3E4F5A6000000000043, B1C2D3E4F5A6000000000045, B1C2D3E4F5A6000000000047, B1C2D3E4F5A6000000000049, B1C2D3E4F5A600000000004B, B1C2D3E4F5A600000000004D, B1C2D3E4F5A600000000004F, B1C2D3E4F5A6000000000051, B1C2D3E4F5A6000000000053, B1C2D3E4F5A6000000000055, B1C2D3E4F5A6000000000057, B1C2D3E4F5A6000000000059, ); name = NTFSCore; path = ../Sources/NTFSCore; sourceTree = "<group>"; };
 
 		B1C2D3E4F5A600000000000E = {
 			isa = PBXNativeTarget;
@@ -135,7 +145,7 @@
 		B1C2D3E4F5A6000000000012 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ( B1C2D3E4F5A6000000000018, ); runOnlyForDeploymentPostprocessing = 0; };
 		B1C2D3E4F5A6000000000016 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
 		B1C2D3E4F5A6000000000010 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( B1C2D3E4F5A6000000000026, B1C2D3E4F5A6000000000028, B1C2D3E4F5A600000000002A, ); runOnlyForDeploymentPostprocessing = 0; };
-		B1C2D3E4F5A6000000000014 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( B1C2D3E4F5A600000000002C, B1C2D3E4F5A600000000002E, B1C2D3E4F5A6000000000030, B1C2D3E4F5A6000000000032, B1C2D3E4F5A6000000000034, B1C2D3E4F5A6000000000036, B1C2D3E4F5A6000000000038, B1C2D3E4F5A600000000003A, B1C2D3E4F5A600000000003C, B1C2D3E4F5A600000000003E, B1C2D3E4F5A6000000000040, B1C2D3E4F5A6000000000042, B1C2D3E4F5A6000000000044, B1C2D3E4F5A6000000000046, B1C2D3E4F5A6000000000048, B1C2D3E4F5A600000000004A, B1C2D3E4F5A600000000004C, B1C2D3E4F5A600000000004E, B1C2D3E4F5A6000000000050, ); runOnlyForDeploymentPostprocessing = 0; };
+		B1C2D3E4F5A6000000000014 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( B1C2D3E4F5A600000000002C, B1C2D3E4F5A600000000002E, B1C2D3E4F5A6000000000030, B1C2D3E4F5A6000000000032, B1C2D3E4F5A6000000000034, B1C2D3E4F5A6000000000036, B1C2D3E4F5A6000000000038, B1C2D3E4F5A600000000003A, B1C2D3E4F5A600000000003C, B1C2D3E4F5A600000000003E, B1C2D3E4F5A6000000000040, B1C2D3E4F5A6000000000042, B1C2D3E4F5A6000000000044, B1C2D3E4F5A6000000000046, B1C2D3E4F5A6000000000048, B1C2D3E4F5A600000000004A, B1C2D3E4F5A600000000004C, B1C2D3E4F5A600000000004E, B1C2D3E4F5A6000000000050, B1C2D3E4F5A6000000000052, B1C2D3E4F5A6000000000054, B1C2D3E4F5A6000000000056, B1C2D3E4F5A6000000000058, B1C2D3E4F5A600000000005A, ); runOnlyForDeploymentPostprocessing = 0; };
 		B1C2D3E4F5A600000000001A = {isa = PBXTargetDependency; target = B1C2D3E4F5A600000000000F; targetProxy = B1C2D3E4F5A600000000001B; };
 
 		B1C2D3E4F5A600000000001D /* Debug */ = {

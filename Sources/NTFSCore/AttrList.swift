@@ -161,6 +161,9 @@ extension NTFSVolume {
 
     // MARK: Writing
 
+    /// The most bytes an $ATTRIBUTE_LIST may hold (256 KB).
+    static let maximumAttributeListSize = 0x40000
+
     /// Writes a file's records after attributes were added, removed or moved between them.
     /// The base record's $ATTRIBUTE_LIST is rebuilt from what the records hold (or dropped when
     /// everything is back in the base record). Everything that can fail for lack of space is
@@ -177,10 +180,15 @@ extension NTFSVolume {
         var listInstance: UInt16?
         var oldListRuns: [Run] = []
         var oldListAllocated: UInt64 = 0
+        var oldListSize = 0
         if let orig = rs.originals[rs.base],
            let old = try MFTRecord(number: rs.base, bytes: orig).attributes().first(where: { $0.type == AttrType.attributeList.rawValue }) {
             listInstance = old.instance
-            if old.nonResident { oldListRuns = old.runs.filter { $0.lcn != nil }; oldListAllocated = old.allocatedSize }
+            if old.nonResident {
+                oldListRuns = old.runs.filter { $0.lcn != nil }
+                oldListAllocated = old.allocatedSize
+                oldListSize = Int(min(old.dataSize, 1 << 20))
+            }
         }
         if let p = base.find(AttrType.attributeList.rawValue) { try base.remove(at: p) }
 
@@ -192,6 +200,9 @@ extension NTFSVolume {
         var reusedOldClusters = false
         if !live.isEmpty {
             let value = listEntries(rs, extensions: live).flatMap { $0.encoded() }
+            // The list's size limit in NTFS: Windows and other drivers refuse a longer one.
+            // (A list that is already longer may still shrink.)
+            guard value.count <= max(Self.maximumAttributeListSize, oldListSize) else { throw NTFSError.noSpace }
             let instance = listInstance ?? base.nextInstance()
             do {
                 let resident = AttrEncode.resident(type: .attributeList, value: value, instance: instance)
@@ -269,20 +280,26 @@ extension NTFSVolume {
     // MARK: Non-resident attributes over several records
 
     /// Stores the runlist and sizes of the non-resident attribute `a` (of the file whose base
-    /// record is `a.owner`). The runlist stays split where it was; a fragment that no longer
-    /// fits in its record keeps what fits and the rest continues in new extension records
-    /// (one fragment each), with an $ATTRIBUTE_LIST in the base record. Fragments past the end
+    /// record is `a.owner`). The runlist stays split where it was, as far as that works: the
+    /// last fragment, when it no longer fits in its record, keeps what fits and the rest
+    /// continues in new extension records (one fragment each), with an $ATTRIBUTE_LIST in the
+    /// base record; a fragment in the middle that no longer fits shares runs with the next one
+    /// or splits in half; neighbours that fit in one record are joined. Fragments past the end
     /// (after truncation) are removed and their records freed once empty; when everything fits
     /// in the base record again the list goes away. `reserveInBase` bytes are kept free in the
     /// base record (beyond the list), for an attribute about to be added there.
     /// Returns the attribute as stored.
     @discardableResult
     func storeNonResident(_ a: Attribute, reserveInBase: Int = 0) throws -> Attribute {
-        // Compressed attributes are not rewritten here (their runs follow compression units).
-        guard !a.isCompressed, a.compressionUnit == 0 else { throw NTFSError.unsupported("compressed attribute") }
-        // A sparse attribute keeps the longer (0x48-byte) header with its allocated size, as
-        // Windows writes it; without it Windows would read the runlist as that size.
-        let longHeader = a.isSparse
+        // A compressed attribute's runs follow its compression units (Compressed.swift lays
+        // them out; here they are stored as given). A sparse attribute may carry a compression
+        // unit without being compressed (older Windows versions and other drivers write 4
+        // there); it is kept as it is.
+        guard a.compressionUnit == 0 || a.isSparse || a.isCompressed else { throw NTFSError.unsupported("compression unit without the flag") }
+        // Sparse and compressed attributes keep the longer (0x48-byte) header with the size
+        // of the clusters they really hold, as Windows writes it; without it Windows would
+        // read the runlist as that size.
+        let longHeader = a.isSparse || a.isCompressed
         let baseNo = a.owner
         var rs = try loadRecords(baseNo)
         let isMFTData = baseNo == MFTRef.mft && a.type == AttrType.data.rawValue && a.name.isEmpty
@@ -336,6 +353,9 @@ extension NTFSVolume {
             return runs.count
         }
         let fresh = RecordEditor(MFTRecord(number: 0, bytes: emptyRecord(0, sequence: 1, inUse: true)))
+        // $MFT's own fragments stay where they are: its extension records must lie in the part
+        // of the table the runs in record 0 map.
+        let repack = baseNo != MFTRef.mft
 
         /// Places the slots, keeping `baseReserve` bytes free in the base record. New records
         /// get placeholder numbers (UInt64.max - k) until they are allocated.
@@ -357,6 +377,13 @@ extension NTFSVolume {
                 }
                 var ed = rs.eds[rec]!
                 let capacity = ed.free - (rec == baseNo ? baseReserve : 0)
+                // Neighbouring fragments that fit in this record together become one again
+                // (the other record is freed once it is empty).
+                while repack, i + 1 < slots.count, fitting(s.runs + slots[i + 1].runs, capacity) == s.runs.count + slots[i + 1].runs.count {
+                    s.runs += slots[i + 1].runs
+                    slots.remove(at: i + 1)
+                }
+                slots[i] = s
                 let k = fitting(s.runs, capacity)
                 if k < 0 || (k == 0 && !s.runs.isEmpty) {
                     // Not even one run fits: the fragment moves to a new extension record.
@@ -366,7 +393,31 @@ extension NTFSVolume {
                     slots[i].record = nil
                     continue
                 }
-                if k < s.runs.count {
+                if k < s.runs.count, repack, i + 1 < slots.count {
+                    // A fragment in the middle overflows (a hole was filled, a compression unit
+                    // rewritten). Shedding just what is too much into a record of its own every
+                    // time would leave a trail of records with a few runs each. Instead the
+                    // fragment shares its runs with the next one when that has the room, and
+                    // otherwise splits in half, so both halves can take what comes next.
+                    let next = slots[i + 1]
+                    let nextCapacity = next.record.map { rs.eds[$0]!.free - ($0 == baseNo ? baseReserve : 0) } ?? fresh.free
+                    let all = s.runs + next.runs
+                    var cut = -1
+                    for h in [min(k, max(1, all.count / 2)), k] where cut < 0 {
+                        if fitting(Array(all[h...]), nextCapacity) == all.count - h { cut = h }
+                    }
+                    if cut >= 0 {
+                        s.runs = Array(all[..<cut])
+                        slots[i + 1].runs = Array(all[cut...])
+                        slots[i + 1].start = all[cut].vcn
+                    } else {
+                        let h = min(k, max(1, s.runs.count / 2))
+                        let rest = Array(s.runs[h...])
+                        s.runs = Array(s.runs[..<h])
+                        slots.insert(Slot(record: nil, start: rest[0].vcn, runs: rest, instance: nil), at: i + 1)
+                    }
+                } else if k < s.runs.count {
+                    // The last fragment (a file that grows): it keeps what fits, so records fill up.
                     let rest = Array(s.runs[k...])
                     s.runs = Array(s.runs[..<k])
                     slots.insert(Slot(record: nil, start: rest[0].vcn, runs: rest, instance: nil), at: i + 1)
@@ -379,7 +430,8 @@ extension NTFSVolume {
                     allocatedSize: first ? a.allocatedSize : 0, dataSize: first ? a.dataSize : 0,
                     initializedSize: first ? a.initializedSize : 0,
                     instance: s.instance ?? ed.nextInstance(), flags: a.flags,
-                    compressedSize: longHeader ? (first ? allocatedBytes : 0) : nil)
+                    compressedSize: longHeader ? (first ? allocatedBytes : 0) : nil,
+                    compressionUnit: longHeader ? a.compressionUnit : 0)
                 try ed.insert(attr)
                 rs.eds[rec] = ed
                 s.record = rec
@@ -496,7 +548,10 @@ extension NTFSVolume {
     ///     or the list itself), largest first, move to extension records, as Windows does;
     ///  2. a resident $ATTRIBUTE_LIST moves to clusters (its runlist stays in the base record);
     ///  3. a directory's index root moves its entries down into index blocks (a file's resident
-    ///     data moves to clusters when that frees room).
+    ///     data moves to clusters when that frees room);
+    ///  4. a file's $FILE_NAMEs move to extension records, largest first, all but one (a file
+    ///     with hard links can fill its base record with names alone; Windows moves them out
+    ///     as well).
     /// Every step keeps the file's contents as they are and either completes or changes
     /// nothing, so a caller that still can't make its change has changed nothing visible.
     /// Returns whether the room is there.
@@ -523,11 +578,10 @@ extension NTFSVolume {
             if try roomy() { return true }
         }
 
-        // 1. Non-resident runlists (largest first). Compressed attributes can't be rewritten by
-        // `storeNonResident`; they stay.
+        // 1. Non-resident runlists (largest first).
         let rec = try readRecord(record)
         let candidates = try rec.attributes()
-            .filter { $0.nonResident && $0.type != AttrType.attributeList.rawValue && !$0.isCompressed && $0.compressionUnit == 0 }
+            .filter { $0.nonResident && $0.type != AttrType.attributeList.rawValue && ($0.compressionUnit == 0 || $0.isSparse || $0.isCompressed) }
             .sorted { $0.length > $1.length }
         for c in candidates {
             guard let a = try file(record).attributes.first(where: { $0.type == c.type && $0.name == c.name && $0.nonResident }),
@@ -583,12 +637,23 @@ extension NTFSVolume {
         if record == MFTRef.root, steps.contains(.rootDescriptor) {
             try attempt { _ = try moveDescriptorToSecure(record) }
         }
+        if try roomy() { return true }
+        // 4. Names of a file with several of them; one stays in the base record. The list this
+        // may create (or grow) costs room too, so it goes on while there is a name to move.
+        if record >= MFTRef.firstUser, !f.isDirectory {
+            while try !roomy() {
+                var moved = false
+                try attempt { moved = try moveResidentAttributeOut(record, reserve: bytes, names: true) }
+                if !moved { break }
+            }
+        }
         return try roomy()
     }
 
     /// Resident attributes of a base record that may move to an extension record. The base
-    /// record keeps $STANDARD_INFORMATION, $ATTRIBUTE_LIST, $FILE_NAME, the unnamed $DATA and
-    /// the index attributes, which other code edits in place there, and an inline
+    /// record keeps $STANDARD_INFORMATION, $ATTRIBUTE_LIST, the unnamed $DATA and the index
+    /// attributes, which other code edits in place there, $FILE_NAME (names move out only as
+    /// the last resort, see `makeRoomInBase` step 4), and an inline
     /// $SECURITY_DESCRIPTOR (it goes to $Secure instead). ($REPARSE_POINT may move: it is only
     /// read after the link is made, through the merged attribute, as Windows allows.)
     private func movableResident(_ base: RecordEditor) -> [AttrHeader] {
@@ -617,11 +682,15 @@ extension NTFSVolume {
     /// `movableResident`) out of the base record `record`, into an extension record with room
     /// (or a new one). The extension record is written before the base record that lists it
     /// (`commitRecords`); the list keeps `reserve` bytes free in the base record or moves to
-    /// clusters. Returns false when nothing is left to move.
-    private func moveResidentAttributeOut(_ record: UInt64, reserve: Int) throws -> Bool {
+    /// clusters. With `names` it is the largest $FILE_NAME instead (the last one stays). Returns
+    /// false when nothing is left to move.
+    private func moveResidentAttributeOut(_ record: UInt64, reserve: Int, names: Bool = false) throws -> Bool {
         var rs = try loadRecords(record)
         var base = rs.eds[record]!
-        guard let h = movableResident(base).max(by: { base.b.u32($0.offset + 4) < base.b.u32($1.offset + 4) }) else { return false }
+        let candidates = names ? base.attributeHeaders().filter { $0.type == AttrType.fileName.rawValue && !$0.nonResident }
+                               : movableResident(base)
+        if names, candidates.count < 2 { return false }
+        guard let h = candidates.max(by: { base.b.u32($0.offset + 4) < base.b.u32($1.offset + 4) }) else { return false }
         let length = Int(base.b.u32(h.offset + 4))
         var attr = Array(base.b[h.offset..<h.offset + length])
         // An extension record with room (keeping a little slack), else a new one.

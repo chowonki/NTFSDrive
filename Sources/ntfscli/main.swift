@@ -24,7 +24,7 @@ let imagePath = args.removeFirst()
 let command = args.removeFirst()
 // NTFS_SECTOR_SIZE=4096 treats an image as a 4K-sector device (for testing).
 let sectorSize = Int(ProcessInfo.processInfo.environment["NTFS_SECTOR_SIZE"] ?? "") ?? 512
-let writable = ["put", "mkdir", "rm", "mv", "truncate", "write"].contains(command)
+let writable = ["put", "mkdir", "rm", "mv", "ln", "truncate", "write"].contains(command)
 
 if command == "format" {   // format [label] [cluster size]
     do {
@@ -120,6 +120,12 @@ do {
         let (a, an) = try parent(vol, args[0])
         let (b, bn) = try parent(vol, args[1])
         try vol.rename(from: a.record, name: an, to: b.record, newName: bn, replace: true)
+        try vol.finishWriting()
+
+    case "ln":       // ln <existing ntfs path> <new ntfs path>: a hard link
+        let f = try vol.resolve(args[0])
+        let (b, bn) = try parent(vol, args[1])
+        try vol.link(record: f.record, to: b.record, name: bn)
         try vol.finishWriting()
 
     case "truncate":

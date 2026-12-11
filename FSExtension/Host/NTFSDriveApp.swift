@@ -92,7 +92,10 @@ struct ContentView: View {
         } message: {
             Text("macOS는 관리자 권한이 있어도 전체 디스크 접근 권한이 있는 앱만 디스크를 직접 검사할 수 있게 합니다. 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근 권한에서 NTFS Drive를 켠 뒤, 앱을 다시 열고 시도하세요. 디스크는 아직 건드리지 않았습니다.")
         }
-        .sheet(item: $store.checkResult) { ResultSheet(title: "\($0.disk) 검사 결과", ok: $0.ok, summary: $0.summary, output: $0.output) }
+        .sheet(item: $store.checkResult) { result in
+            ResultSheet(title: "\(result.disk) \(result.title)", ok: result.ok, summary: result.summary, output: result.output,
+                        restorable: result.restorable)
+        }
         .sheet(isPresented: $store.formatSetupShown) { FormatSetupSheet() }
         .toolbar {
             ToolbarItem {
@@ -185,6 +188,7 @@ struct FullDiskAccessBanner: View {
 struct DiskRow: View {
     @EnvironmentObject private var store: DiskStore
     let disk: NTFSDisk
+    @State private var confirmRestore = false
 
     private var working: Bool { store.isWorking(disk) }
 
@@ -212,7 +216,19 @@ struct DiskRow: View {
         }
         .padding(.vertical, 6)
         .contextMenu { menuItems }
+        .restoreWriteConfirmation(isPresented: $confirmRestore, disk: disk)
     }
+
+    /// What a volume mounted by us allows (nil otherwise): the extension refuses changes on a
+    /// volume it mounts read-write, so its own reason counts besides the mount's read-only flag.
+    private var writeState: (readOnly: Bool, note: String?, offerRestore: Bool)? {
+        guard disk.driver == .ours, disk.isMounted else { return nil }
+        return HostLogic.writeState(mountedReadOnly: disk.isReadOnly, block: disk.writeBlock)
+    }
+
+    /// Mounted by us with the "not cleanly unmounted" mark: "쓰기 다시 허용" is offered (the
+    /// check decides whether it may).
+    private var canOfferRestore: Bool { writeState?.offerRestore == true }
 
     private var details: String {
         var parts = [disk.bsdName, ByteCountFormatter.string(fromByteCount: disk.size, countStyle: .file)]
@@ -223,8 +239,8 @@ struct DiskRow: View {
 
     private var note: String? {
         switch disk.driver {
-        case .ours where disk.isMounted && disk.isReadOnly:
-            return "읽기 전용으로 연결됐습니다. Windows의 ‘빠른 시작’·최대 절전 상태이거나 안전하게 꺼내지 않은 디스크일 수 있습니다. Windows에서 chkdsk 후 ‘시스템 종료’로 끄면 쓸 수 있습니다."
+        case .ours where disk.isMounted:
+            return writeState?.note
         case .other(let name) where disk.isThirdParty:
             return "\(name)이 맡고 있는 디스크입니다. NTFS Drive로 쓰려면 그 앱을 끄거나 지우세요."
         case .other(let name):
@@ -246,6 +262,11 @@ struct DiskRow: View {
                 Button("NTFS Drive로 연결") { store.remount(disk) }
             } else if !disk.isMounted, disk.driver == .ours {
                 Button("연결") { store.mount(disk) }
+            }
+            if canOfferRestore {
+                Button("쓰기 다시 허용…") { confirmRestore = true }
+                    .help("전체 검사 뒤 문제가 없으면 ‘안전하게 꺼내지 않음’ 표시를 지워 다시 쓸 수 있게 합니다")
+                    .disabled(store.checking != nil)
             }
             if disk.driver == .ours {
                 Button { store.check(disk) } label: { Image(systemName: "stethoscope") }
@@ -270,6 +291,7 @@ struct DiskRow: View {
             Button("연결") { store.mount(disk) }
         }
         if !working, disk.driver == .ours { Button("검사") { store.check(disk) }.disabled(store.checking != nil) }
+        if !working, canOfferRestore { Button("쓰기 다시 허용…") { confirmRestore = true }.disabled(store.checking != nil) }
         if !working, !disk.isInternal {
             Button("꺼내기") { store.eject(disk) }
             Divider()
@@ -284,7 +306,9 @@ struct StatusBadge: View {
     var body: some View {
         let (text, color): (String, Color) = {
             if !disk.isMounted { return ("연결 안 됨", .gray) }
-            if case .ours = disk.driver, !disk.isReadOnly { return ("읽기·쓰기", .green) }
+            if case .ours = disk.driver, !HostLogic.writeState(mountedReadOnly: disk.isReadOnly, block: disk.writeBlock).readOnly {
+                return ("읽기·쓰기", .green)
+            }
             return ("읽기 전용", .orange)
         }()
         Text(text)
@@ -334,6 +358,10 @@ struct ResultSheet: View {
     let ok: Bool
     let summary: String
     let output: String
+    /// The disk "쓰기 다시 허용" is offered for (after a check that found only the mark).
+    var restorable: NTFSDisk? = nil
+    @EnvironmentObject private var store: DiskStore
+    @State private var confirmRestore = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -356,12 +384,45 @@ struct ResultSheet: View {
             .frame(minHeight: 140, maxHeight: 260)
             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
             HStack {
+                if restorable != nil {
+                    Button("쓰기 다시 허용…") { confirmRestore = true }.disabled(store.checking != nil)
+                }
                 Spacer()
                 Button("닫기") { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
         .frame(width: 480)
+        .restoreWriteConfirmation(isPresented: $confirmRestore, disk: restorable) { dismiss() }
+    }
+}
+
+private struct RestoreWriteConfirmation: ViewModifier {
+    @EnvironmentObject private var store: DiskStore
+    @Binding var isPresented: Bool
+    let disk: NTFSDisk?
+    let before: () -> Void
+
+    func body(content: Content) -> some View {
+        let text = HostLogic.restoreWriteConfirmation(volume: disk?.displayName ?? "")
+        content.alert(text.title, isPresented: $isPresented) {
+            Button("검사하고 쓰기 다시 허용") {
+                guard let disk else { return }
+                before()
+                store.restoreWriteAccess(disk)
+            }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text(text.message)
+        }
+    }
+}
+
+extension View {
+    /// The confirmation before "쓰기 다시 허용" runs for `disk` (`before` runs first, e.g. to
+    /// close the sheet the button is in).
+    func restoreWriteConfirmation(isPresented: Binding<Bool>, disk: NTFSDisk?, before: @escaping () -> Void = {}) -> some View {
+        modifier(RestoreWriteConfirmation(isPresented: isPresented, disk: disk, before: before))
     }
 }
 

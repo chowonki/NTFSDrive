@@ -11,32 +11,25 @@ if pid=$(/usr/bin/pgrep -x -u root storagekitd) && ! /usr/bin/pgrep -P "$pid" >/
 fi
 # Launch Services는 번들 수정 시각이 등록 시각 직전(5분 이내)이면 앱을 열 때마다 다시 등록하고,
 # 다시 등록할 때마다 실행 중인 확장이 종료돼 연결된 디스크가 빈 채로 멈춘다(강제 추출 필요).
-# PackageKit은 이 스크립트가 끝난 뒤에 번들을 touch하고 등록하므로 여기서는 고칠 수 없다.
-# 그래서 설치가 끝난 뒤 실행되는 일회성 launchd 작업에 넘긴다: 수정 시각을 과거로 돌리고 한 번
-# 등록한 다음, preinstall이 연결 해제한 디스크를 다시 연결하고 앱을 연다.
-LABEL=com.chowonki.NTFSDrive.finish-install
-FIN=/var/run/ntfsdrive-finish.sh
-PL=/var/run/$LABEL.plist
-/bin/launchctl bootout "system/$LABEL" 2>/dev/null || true
-/bin/rm -f "$FIN" "$PL"
-/bin/cat > "$FIN" <<'FINISH'
-#!/bin/sh
-LABEL=com.chowonki.NTFSDrive.finish-install
-STATE=/var/run/ntfsdrive-remount
+# 설치 프로그램은 payload의 앱 번들을 스크립트가 끝난 뒤에 touch·등록하고, 설치된 뒤에는 macOS의
+# 앱 보호가 번들 수정을 막는다. 그래서 앱은 payload에 넣지 않고 여기서 직접 풀어 놓은 다음
+# (수정 시각은 과거) 한 번만 등록하고, 디스크를 다시 연결하고, 앱을 연다.
 APP="/Applications/NTFS Drive.app"
 LSR=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 user=$(/usr/bin/stat -f %Su /dev/console)
 uid=$(/usr/bin/stat -f %u /dev/console)
 as_user=0
 if [ "$uid" -gt 0 ] 2>/dev/null && [ "$user" != root ] && [ "$user" != _mbsetupuser ]; then as_user=1; fi
-# 설치 프로그램이 번들을 touch·등록하는 일을 마칠 때까지 기다린다: 수정 시각이 3초 동안 그대로일 때까지 (최대 60초).
-/bin/sleep 3
-last=""; same=0; n=0
-while [ "$same" -lt 3 ] && [ "$n" -lt 60 ]; do
-  cur=$(/usr/bin/stat -f %m "$APP" 2>/dev/null)
-  if [ "$cur" = "$last" ]; then same=$((same + 1)); else same=0; last=$cur; fi
-  n=$((n + 1)); /bin/sleep 1
-done
+# 앱은 패키지의 payload가 아니라 이 스크립트 옆의 app.tar에 들어 있다 (수정 시각 포함).
+ARCHIVE="$(/usr/bin/dirname "$0")/app.tar"
+if [ -f "$ARCHIVE" ]; then
+  /bin/rm -rf "$APP"
+  if ! /usr/bin/tar -xpf "$ARCHIVE" -C /Applications; then
+    echo "NTFS Drive 설치: 앱을 풀지 못했습니다."
+    exit 1
+  fi
+  /usr/sbin/chown -R root:wheel "$APP"
+fi
 if [ -d "$APP" ]; then
   /usr/bin/touch -t 202601010000 "$APP" 2>/dev/null || true
   "$LSR" -f -R "$APP" >/dev/null 2>&1 || true
@@ -75,25 +68,5 @@ fi
 # 설치 스크립트는 root로 돌기 때문에 사용자 세션에서, 그 사용자로 연다.
 if [ "$as_user" = 1 ]; then
   /bin/launchctl asuser "$uid" /usr/bin/sudo -u "$user" /usr/bin/open -a "$APP" >/dev/null 2>&1 || true
-fi
-/bin/rm -f /var/run/ntfsdrive-finish.sh "/var/run/$LABEL.plist"
-/bin/launchctl bootout "system/$LABEL" 2>/dev/null
-exit 0
-FINISH
-/bin/chmod 700 "$FIN"
-/bin/cat > "$PL" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>$LABEL</string>
-<key>ProgramArguments</key><array><string>/bin/sh</string><string>$FIN</string></array>
-<key>RunAtLoad</key><true/>
-<key>AbandonProcessGroup</key><true/>
-</dict></plist>
-PLIST
-/bin/chmod 644 "$PL"
-if ! /bin/launchctl bootstrap system "$PL" 2>/dev/null; then
-  # launchd에 넘기지 못하면 이 스크립트에서 바로 마무리한다 (재등록 문제는 남지만 디스크는 다시 연결된다).
-  ( /bin/sh "$FIN" >/dev/null 2>&1 & )
 fi
 exit 0

@@ -31,7 +31,8 @@ enum AttrEncode {
     /// carry the same header with 0 there, as Windows and ntfs-3g write them).
     static func nonResident(type: UInt32, name: [UInt16], runs: [Run], lowestVCN: Int64, highestVCN: Int64,
                             allocatedSize: UInt64, dataSize: UInt64, initializedSize: UInt64,
-                            instance: UInt16, flags: UInt16 = 0, compressedSize: UInt64? = nil) -> [UInt8] {
+                            instance: UInt16, flags: UInt16 = 0, compressedSize: UInt64? = nil,
+                            compressionUnit: Int = 0) -> [UInt8] {
         let nameOfs = compressedSize == nil ? 0x40 : 0x48
         let mpOfs = align8(nameOfs + 2 * name.count)
         let mp = Runlist.encode(runs)
@@ -47,7 +48,7 @@ enum AttrEncode {
         b.put64(0x10, UInt64(bitPattern: lowestVCN))
         b.put64(0x18, UInt64(bitPattern: highestVCN))
         b.put16(0x20, UInt16(mpOfs))
-        b[0x22] = 0
+        b[0x22] = UInt8(truncatingIfNeeded: compressionUnit)
         b.put64(0x28, allocatedSize)
         b.put64(0x30, dataSize)
         b.put64(0x38, initializedSize)

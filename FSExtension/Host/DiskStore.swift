@@ -23,6 +23,8 @@ struct NTFSDisk: Identifiable, Equatable {
     let protocolName: String?
     let model: String?
     var isReadOnly = false
+    /// Why the extension refuses changes on this mount (nil: it doesn't, or didn't say).
+    var writeBlock: HostLogic.WriteBlock?
     var freeBytes: Int64?
 
     var isMounted: Bool { mountURL != nil }
@@ -108,7 +110,7 @@ final class DiskStore: ObservableObject {
         }
         raw[bsd] = disk
         if let i = disks.firstIndex(where: { $0.bsdName == bsd }) {
-            if disks[i].mountURL == d.mountURL { d.isReadOnly = disks[i].isReadOnly; d.freeBytes = disks[i].freeBytes }
+            if disks[i].mountURL == d.mountURL { d.isReadOnly = disks[i].isReadOnly; d.writeBlock = disks[i].writeBlock; d.freeBytes = disks[i].freeBytes }
             disks[i] = d
         } else {
             disks.append(d)
@@ -159,15 +161,17 @@ final class DiskStore: ObservableObject {
         return d
     }
 
-    /// Free space and the read-only state come from statfs, which for an FSKit volume is a call
+    /// Free space and the read-only state come from statfs (and the extension's reason for
+    /// refusing changes from an extended attribute it answers), which for an FSKit volume is a call
     /// into the extension: done off the main thread so a busy volume can't freeze the window.
     private func refreshVolumeInfo(_ bsd: String, _ url: URL) {
         Task.detached {
             // Read through a fresh URL: the stored one would return its cached first values.
-            let (readOnly, free) = HostLogic.volumeInfo(url)
+            let (readOnly, free, block) = HostLogic.volumeInfo(url)
             await MainActor.run {
                 guard let i = self.disks.firstIndex(where: { $0.bsdName == bsd }), self.disks[i].mountURL == url else { return }
                 self.disks[i].isReadOnly = readOnly
+                self.disks[i].writeBlock = block
                 self.disks[i].freeBytes = free
             }
         }
@@ -275,9 +279,13 @@ final class DiskStore: ObservableObject {
     struct CheckResult: Identifiable {
         let id = UUID()
         let disk: String
+        var title = "검사 결과"
         let ok: Bool
         let summary: String
         let output: String
+        /// Set when the check found the volume sound but marked "not cleanly unmounted":
+        /// the disk "쓰기 다시 허용" can be run for.
+        var restorable: NTFSDisk?
     }
 
     @Published var checking: String?
@@ -285,7 +293,15 @@ final class DiskStore: ObservableObject {
 
     /// Read-only check through the extension (`fsck_fskit -n`). The volume is unmounted for the
     /// check and mounted again afterwards.
-    func check(_ d: NTFSDisk) {
+    func check(_ d: NTFSDisk) { runCheck(d, repair: false) }
+
+    /// "쓰기 다시 허용": the same full check, asked (`fsck_fskit -y`) to clear the "not cleanly
+    /// unmounted" mark when it finds no problem. The extension decides; a refusal changes
+    /// nothing on the disk. Asked for only after the user confirmed
+    /// (`HostLogic.restoreWriteConfirmation`).
+    func restoreWriteAccess(_ d: NTFSDisk) { runCheck(d, repair: true) }
+
+    private func runCheck(_ d: NTFSDisk, repair: Bool) {
         guard checking == nil, !isWorking(d), canAccessDevice(d.bsdName) else { return }
         checking = d.bsdName
         let wasMounted = d.isMounted
@@ -296,10 +312,11 @@ final class DiskStore: ObservableObject {
                 let script = """
                     \(Self.guardFunction)
                     same \(d.bsdName) Size \(d.size)
-                    asuser \(d.bsdName) /sbin/fsck_fskit -t \(Self.fsShortName) -n /dev/\(d.bsdName)
+                    asuser \(d.bsdName) /sbin/fsck_fskit -t \(Self.fsShortName) \(repair ? "-y" : "-n") /dev/\(d.bsdName)
                     """
                 let sr = Self.runDeviceScript(script, device: d.bsdName,
-                                              prompt: "NTFS Drive가 디스크를 검사하려고 합니다.")
+                                              prompt: repair ? "NTFS Drive가 디스크를 검사하고 쓰기를 다시 허용하려고 합니다."
+                                                             : "NTFS Drive가 디스크를 검사하려고 합니다.")
                 await MainActor.run {
                     self.checking = nil
                     if case .cancelled = sr {
@@ -312,13 +329,23 @@ final class DiskStore: ObservableObject {
                         return
                     }
                     self.refreshFullDiskAccess()
-                    let r = HostLogic.checkSummary(sr, extensionEnabled: self.extensionState != .disabled
-                                                       && self.extensionState != .missing,
-                                                   fullDiskAccess: self.fullDiskAccess, wasMounted: wasMounted)
+                    let enabled = self.extensionState != .disabled && self.extensionState != .missing
+                    let r: (ok: Bool, found: Bool, summary: String, output: String, canRestore: Bool)
+                    if repair {
+                        let x = HostLogic.repairSummary(sr, extensionEnabled: enabled, fullDiskAccess: self.fullDiskAccess,
+                                                        wasMounted: wasMounted)
+                        r = (x.ok, x.found, x.summary, x.output, false)
+                    } else {
+                        let x = HostLogic.checkSummary(sr, extensionEnabled: enabled, fullDiskAccess: self.fullDiskAccess,
+                                                       wasMounted: wasMounted)
+                        // Sound but not writable: not the green seal.
+                        r = (x.ok && x.readOnlyReason == nil, x.found, x.summary, x.output, x.canRestoreWrite)
+                    }
                     let show: (String?) -> Void = { note in
-                        self.checkResult = CheckResult(disk: d.displayName, ok: r.ok,
-                                                       summary: r.summary + (note.map { "\n\n" + $0 } ?? ""),
-                                                       output: r.output)
+                        self.checkResult = CheckResult(disk: d.displayName, title: repair ? "쓰기 다시 허용 결과" : "검사 결과",
+                                                       ok: r.ok, summary: r.summary + (note.map { "\n\n" + $0 } ?? ""),
+                                                       output: r.output,
+                                                       restorable: r.canRestore ? self.disks.first { $0.bsdName == d.bsdName } ?? d : nil)
                     }
                     // Mounted again before the result sheet opens: an alert can't be shown over
                     // the sheet, so a failed mount is told in the sheet itself.

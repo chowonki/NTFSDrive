@@ -64,7 +64,7 @@ let hostScenarios: [Scenario] = [
         defer { _ = try? runTool("/usr/bin/hdiutil", ["detach", "-force", mnt.path]) }
         // As in the app: the URL kept from Disk Arbitration, already read once, read again on a
         // thread without a run loop (a main run loop pass would drop the cached values).
-        var result: Result<(before: Int64, after: (readOnly: Bool, free: Int64?)), Error>?
+        var result: Result<(before: Int64, after: (readOnly: Bool, free: Int64?, writeBlock: HostLogic.WriteBlock?)), Error>?
         let thread = Thread {
             result = Result {
                 let stored = URL(fileURLWithPath: mnt.path, isDirectory: true)

@@ -129,6 +129,8 @@ func robustnessChildMain() -> Int32? {
             done.wait()
             let out = try result.get()
             if op == "check512" { return out.contains { $0.contains("index too deep") } ? ChildExit.ok : ChildExit.failed }
+        case "woffuzz":
+            return wofFuzzChild(args)   // WOF.swift: damaged chunks through the decoders
         case "checkmem":
             let v = try NTFSVolume(device: try FileDevice(path: args[0], writable: false))
             let before = footprint()

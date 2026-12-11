@@ -20,6 +20,8 @@ public enum NTFSError: Error, CustomStringConvertible {
     /// A value larger than the operation takes (an extended attribute over the size limit):
     /// E2BIG.
     case tooLarge(String)
+    /// The file already has as many names (hard links) as NTFS allows: EMLINK.
+    case tooManyLinks
 
     public var description: String {
         switch self {
@@ -38,6 +40,7 @@ public enum NTFSError: Error, CustomStringConvertible {
         case .notPermitted(let s): return "not permitted: \(s)"
         case .invalidArgument(let s): return "invalid argument: \(s)"
         case .tooLarge(let s): return "too large: \(s)"
+        case .tooManyLinks: return "too many links"
         }
     }
 
@@ -56,6 +59,7 @@ public enum NTFSError: Error, CustomStringConvertible {
         case .notPermitted: return EPERM
         case .invalidArgument: return EINVAL
         case .tooLarge: return E2BIG
+        case .tooManyLinks: return EMLINK
         case .notNTFS, .corrupt: return EIO
         case .io: return EIO
         }
@@ -348,6 +352,12 @@ public final class AlignedDevice {
             for k in keys[i]...keys[j] { dirty[k] = nil }
             i = j + 1
         }
+    }
+
+    /// Drops the metadata writes that are still waiting (after a failed write-out, when what
+    /// they would have written must not reach the device later on its own).
+    public func discardDeferred() {
+        lock.withLock { dirty.removeAll() }
     }
 
     /// Writes pending metadata and asks the device to make everything durable.

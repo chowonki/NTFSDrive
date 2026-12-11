@@ -100,6 +100,13 @@ extension NTFSVolume {
             MacXattr.xattrName($0.name) != MacXattr.finderInfo && MacXattr.xattrName($0.name) != MacXattr.resourceFork }
     }
 
+    /// Whether `a` is the stream holding the contents of a WOF-compressed file: it is the
+    /// file's data, not an extended attribute (shown as one, copying the file would carry the
+    /// compressed bytes along).
+    func isWOFData(_ f: NTFSFile, _ a: Attribute) -> Bool {
+        f.reparseTag == ReparseTag.wof && namesEqualIgnoringCase(a.name, Self.wofStreamName)
+    }
+
     /// The whole value of a stream.
     func streamValue(_ a: Attribute) throws -> [UInt8] {
         guard a.size <= UInt64(MacXattr.maxSize) else { throw NTFSError.tooLarge("stream larger than \(MacXattr.maxSize) bytes") }
@@ -273,6 +280,7 @@ extension NTFSVolume {
         guard let f = current(f) else { return [] }
         var out: [String] = []
         for a in namedStreams(f) where !a.isEncrypted && a.size <= UInt64(MacXattr.maxSize) {
+            if isWOFData(f, a) { continue }
             let n = MacXattr.xattrName(a.name)
             if n == MacXattr.finderInfo {
                 guard let v = try? streamValue(a), let info = MacXattr.finderInfo(fromAfpInfo: v), info.contains(where: { $0 != 0 }) else { continue }
@@ -307,7 +315,7 @@ extension NTFSVolume {
     public func xattr(_ f: NTFSFile, name: String) throws -> [UInt8]? {
         lock.lock(); defer { lock.unlock() }
         guard let f = current(f) else { throw NTFSError.notFound }
-        guard let a = try xattrStream(f, name) else { return nil }
+        guard let a = try xattrStream(f, name), !isWOFData(f, a) else { return nil }
         let v = try streamValue(a)
         if name == MacXattr.finderInfo {
             guard let info = MacXattr.finderInfo(fromAfpInfo: v), info.contains(where: { $0 != 0 }) else { return nil }

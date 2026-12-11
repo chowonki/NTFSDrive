@@ -335,7 +335,14 @@ let attributeListScenarios: [Scenario] = [
         }
         let lc = try dataLayout(volume, c)
         try expect(lc.list && lc.runs >= 1000, "C.bin: \(lc)")
-        try expect(try volume.file(c).attribute(.attributeList)?.nonResident == true, "C.bin's attribute list is resident")
+        // The base record shares its runs with the next fragment to keep the list resident;
+        // some more attributes push the list out to clusters.
+        var extra = 0
+        while extra < 40, try !(volume.file(c).attribute(.attributeList)?.nonResident ?? false) {
+            try volume.setXattr(record: c, name: "user.extra.\(extra)", value: [UInt8](repeating: UInt8(extra), count: 200))
+            extra += 1
+        }
+        try expect(try volume.file(c).attribute(.attributeList)?.nonResident == true, "C.bin's attribute list is resident: \(lc)")
         try verifyFile(volume, c, size: size, "C.bin") { patternBytes(tag: 21, offset: $0, count: $1) }
         try checkOpen(volume, "after writing into 1-cluster holes")
         // Many new files: $MFT has to grow into 1-cluster holes.

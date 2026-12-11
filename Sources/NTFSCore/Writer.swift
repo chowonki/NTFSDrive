@@ -1,14 +1,117 @@
 import Foundation
 
+/// Why a volume can only be mounted read-only.
+public enum WriteBlocker: Equatable, Sendable, CustomStringConvertible {
+    /// The device was opened read-only.
+    case deviceReadOnly
+    /// The dirty flag is set: the volume was not cleanly unmounted.
+    case notCleanlyUnmounted
+    /// Windows is hibernated or was shut down with Fast Startup.
+    case hibernated
+    /// $LogFile is not in a state that is safe to discard.
+    case journal(JournalProblem)
+
+    public var description: String {
+        switch self {
+        case .deviceReadOnly: return "device is read-only"
+        case .notCleanlyUnmounted: return "the volume was not cleanly unmounted (run chkdsk in Windows)"
+        case .hibernated: return "Windows is hibernated or used Fast Startup — shut Windows down fully"
+        case .journal(let p): return p.description
+        }
+    }
+}
+
+/// What is wrong with $LogFile (the Windows journal).
+public enum JournalProblem: Equatable, Sendable, CustomStringConvertible {
+    /// $LogFile could not be read.
+    case unreadable
+    /// chkdsk left its marker in the journal.
+    case chkdskMarker
+    /// Neither restart page is valid.
+    case unknownFormat
+    /// The restart area is damaged.
+    case damaged
+    /// Windows did not close the journal: changes may be waiting in it.
+    case unfinished
+
+    public var description: String {
+        switch self {
+        case .unreadable: return "cannot read $LogFile"
+        case .chkdskMarker: return "chkdsk left the Windows journal unfinished (open the disk in Windows first)"
+        case .unknownFormat: return "unknown or damaged $LogFile"
+        case .damaged: return "damaged $LogFile"
+        case .unfinished: return "the Windows journal has unfinished changes (shut Windows down cleanly)"
+        }
+    }
+}
+
+/// Result of `NTFSVolume.restoreWriteAccess`.
+public struct WriteAccessRepair: Sendable {
+    public enum Refusal: Equatable, Sendable {
+        /// The device was opened read-only.
+        case deviceReadOnly
+        /// This volume object is in the middle of its own writing session.
+        case sessionOpen
+        /// Windows is hibernated or was shut down with Fast Startup.
+        case hibernated
+        /// $LogFile has unfinished Windows changes, a chkdsk marker, or is unreadable.
+        case windowsJournal(JournalProblem)
+        /// The journal was written by Windows after the flag was set: the volume has been in
+        /// Windows' hands since, and the dirty flag is Windows' business.
+        case markedByWindows
+        /// The full check could not be completed (damaged structures or an I/O error).
+        case checkFailed(String)
+        /// The full check found structural problems (`report.problems`).
+        case problemsFound
+        /// Writing failed. The dirty flag is set on the device as before (when clearing it
+        /// failed halfway, the original $Volume record was written back and flushed).
+        case writeFailed(String)
+    }
+    public enum Outcome: Equatable, Sendable {
+        /// The dirty flag is not set: nothing to do, nothing written.
+        case notNeeded
+        /// Dry run: every condition holds; the flag would be cleared. Nothing written.
+        case possible
+        /// The dirty flag was cleared: the volume mounts writable again.
+        case restored
+        /// The dirty flag was not cleared. Nothing was changed (after `.writeFailed`, at most
+        /// stale size and time copies in directory entries were brought up to date).
+        case refused(Refusal)
+        /// Clearing the flag failed halfway and the original could not be put back (or made
+        /// durable) either: the flag may or may not be set on the device now.
+        case uncertain(String)
+    }
+    public let outcome: Outcome
+    /// The full check's findings, when it got as far as running it to the end.
+    public let report: CheckReport?
+    /// Whether the dirty flag carries the mark of a session of this driver (`beginWriting`
+    /// leaves it; versions before this feature did not). Without it the flag may come from an interrupted
+    /// session of an earlier version, or from Windows or another driver before some driver
+    /// emptied the journal: that cannot be told apart, and the check is then the only evidence.
+    public let markedByThisDriver: Bool
+
+    init(outcome: Outcome, report: CheckReport? = nil, markedByThisDriver: Bool = false) {
+        self.outcome = outcome
+        self.report = report
+        self.markedByThisDriver = markedByThisDriver
+    }
+}
+
 extension NTFSVolume {
     // MARK: - Write safety
 
     /// Why the volume can only be mounted read-only (nil = writable).
-    public func readOnlyReason() -> String? {
-        if !dev.device.isWritable { return "device is read-only" }
-        if isDirty { return "the volume was not cleanly unmounted (run chkdsk in Windows)" }
-        if hibernated() { return "Windows is hibernated or used Fast Startup — shut Windows down fully" }
-        if let r = logFileProblem() { return r }
+    public func readOnlyReason() -> String? { writeBlocker()?.description }
+
+    /// Why the volume can only be mounted read-only (nil = writable). Meant for a volume no
+    /// session of this object has written to yet (a session of its own sets the dirty flag).
+    /// `ignoringDevice` leaves out whether the device itself was opened for writing (a
+    /// read-only check opens it read-only).
+    public func writeBlocker(ignoringDevice: Bool = false) -> WriteBlocker? {
+        if !ignoringDevice && !dev.device.isWritable { return .deviceReadOnly }
+        if isDirty { return .notCleanlyUnmounted }
+        if hibernated() { return .hibernated }
+        if let p = logFileProblem() { return .journal(p) }
         return nil
     }
 
@@ -22,9 +125,9 @@ extension NTFSVolume {
 
     /// $LogFile must be clean (all transactions committed) or already reset. There are two
     /// restart pages; the one with the newer current LSN is authoritative.
-    private func logFileProblem() -> String? {
+    private func logFileProblem() -> JournalProblem? {
         guard let f = try? file(MFTRef.logFile), let d = f.data,
-              let first = try? read(d, offset: 0, count: 4096), first.count >= 0x14 else { return "cannot read $LogFile" }
+              let first = try? read(d, offset: 0, count: 4096), first.count >= 0x14 else { return .unreadable }
         if first.allSatisfy({ $0 == 0xFF }) { return nil }   // already reset (empty log)
         // System page size lives in the restart page header (0x10); default 4 KB.
         var pageSize = Int(first.u32(0x10))
@@ -33,25 +136,21 @@ extension NTFSVolume {
         for i in 0..<2 {
             guard let raw = try? read(d, offset: UInt64(i * pageSize), count: pageSize), raw.count == pageSize else { continue }
             let magic = String(decoding: raw[0..<4], as: UTF8.self)
-            if magic == "CHKD" { return "chkdsk left the Windows journal unfinished (open the disk in Windows first)" }
+            if magic == "CHKD" { return .chkdskMarker }
             if magic != "RSTR" { continue }
             var p = raw
             guard (try? Fixup.apply(&p)) != nil else { continue }
             pages.append(p)
         }
-        guard !pages.isEmpty else { return "unknown or damaged $LogFile" }
+        guard !pages.isEmpty else { return .unknownFormat }
         func restartArea(_ p: [UInt8]) -> (lsn: UInt64, inUse: UInt16, flags: UInt16)? {
             guard p.count >= 0x1A else { return nil }
             let ra = Int(p.u16(0x18))
             guard ra + 0x10 <= p.count else { return nil }
             return (p.u64(ra), p.u16(ra + 0x0C), p.u16(ra + 0x0E))
         }
-        guard let newest = pages.compactMap(restartArea).max(by: { $0.lsn < $1.lsn }) else {
-            return "damaged $LogFile"
-        }
-        if newest.inUse != 0xFFFF && newest.flags & 0x0002 == 0 {
-            return "the Windows journal has unfinished changes (shut Windows down cleanly)"
-        }
+        guard let newest = pages.compactMap(restartArea).max(by: { $0.lsn < $1.lsn }) else { return .damaged }
+        if newest.inUse != 0xFFFF && newest.flags & 0x0002 == 0 { return .unfinished }
         return nil
     }
 
@@ -73,6 +172,8 @@ extension NTFSVolume {
         }
         logReset = true
         try dev.flush()
+        // The session mark goes out in the same record write as the dirty flag.
+        sessionMark = true
         try setVolumeFlags(volumeFlags | 0x0001)
         // The dirty flag must be on disk before any metadata changes.
         try dev.flush()
@@ -91,13 +192,172 @@ extension NTFSVolume {
         guard orphans.isEmpty else { return }
         writing = false
         do {
+            sessionMark = false
             try setVolumeFlags(volumeFlags & ~0x0001)
             try dev.flush()
         } catch {
             // Whatever reached the disk, the next change must set the dirty flag again.
             volumeFlags |= 0x0001
+            sessionMark = true
             throw error
         }
+    }
+
+    // MARK: - The session mark
+
+    /// Sixteen bytes `beginWriting` leaves in the unused tail of $Volume's record together with
+    /// the dirty flag, and `finishWriting` takes away with it: proof that the flag was set by a
+    /// session of this driver. The bytes past a record's "bytes in use" mean nothing to NTFS;
+    /// Windows, chkdsk and other drivers ignore them, and a driver that rebuilds the record
+    /// can at worst lose the mark (which is then read as "not ours").
+    static let sessionMarkBytes: [UInt8] = Array("NTFSDrive\u{0}active".utf8)   // 16 bytes
+
+    /// Where the mark sits in $Volume's record: clear of the fixup words at the sector ends.
+    private var sessionMarkRange: Range<Int> { (recordSize - 24)..<(recordSize - 8) }
+
+    /// Puts the mark into (or takes it out of) $Volume's record on its way to the device. Every
+    /// write of that record passes here (`writeRecord`), so changing the label during a session
+    /// keeps the mark. A record too full to hold it goes without.
+    func stampSessionMark(_ record: inout [UInt8]) {
+        let r = sessionMarkRange
+        guard record.count == recordSize, r.lowerBound >= 0x30, Int(record.u32(0x18)) <= r.lowerBound,
+              Self.sessionMarkBytes.count == r.count else { return }
+        record.replaceSubrange(r, with: sessionMark ? Self.sessionMarkBytes : [UInt8].zeros(r.count))
+    }
+
+    /// Whether $Volume's record carries the mark of a session of this driver.
+    func hasSessionMark() -> Bool {
+        guard let r = try? readRecord(MFTRef.volume), r.bytes.count == recordSize, sessionMarkRange.lowerBound >= 0x30,
+              Int(r.bytes.u32(0x18)) <= sessionMarkRange.lowerBound else { return false }
+        return Array(r.bytes[sessionMarkRange]) == Self.sessionMarkBytes
+    }
+
+    // MARK: - Writing again after an interrupted session
+
+    /// Whether $LogFile is in the state `beginWriting` leaves it in (filled with 0xFF). Windows
+    /// never leaves it like that: it writes new restart pages as soon as it mounts the volume.
+    /// (Other drivers do: ntfs-3g and Linux's ntfs3 empty the journal the same way.)
+    private func logFileIsReset() -> Bool {
+        guard let f = try? file(MFTRef.logFile), let d = f.data, d.size >= 4096,
+              let first = try? read(d, offset: 0, count: 4096), first.count == 4096 else { return false }
+        return first.allSatisfy { $0 == 0xFF }
+    }
+
+    /// Makes a volume writable again whose only write blocker is the dirty flag left behind by
+    /// an interrupted session (the process was killed, the disk unplugged or the power lost
+    /// while the volume was mounted and had been written to).
+    ///
+    /// This driver keeps no journal: `beginWriting` empties $LogFile (fills it with 0xFF) and
+    /// then sets the dirty flag, and `finishWriting` clears the flag. After an interruption
+    /// there is therefore nothing to replay; what matters is whether the metadata that reached
+    /// the disk is consistent. The flag is cleared only when ALL of these hold:
+    ///  1. the dirty flag is set (otherwise nothing is done: `.notNeeded`);
+    ///  2. the device is writable, and this volume object has no session of its own running;
+    ///  3. Windows is not hibernated (no active hiberfil.sys);
+    ///  4. $LogFile is acceptable to `writeBlocker` (no unfinished Windows journal, no chkdsk
+    ///     marker) AND is in the emptied state this driver leaves. A dirty flag next to a
+    ///     Windows-written journal means Windows has had the volume since: that is left to
+    ///     chkdsk;
+    ///  5. the full check (`checkReport`) completes and reports no structural problem.
+    ///
+    /// Whose flag it is: `beginWriting` leaves a mark with the flag
+    /// (`sessionMarkBytes`), and the result says whether it is there (`markedByThisDriver`).
+    /// Its absence does not refuse: sessions of earlier versions left none, and those volumes
+    /// must stay recoverable. So "dirty + emptied journal" without the mark can also be a flag
+    /// Windows set (it sets it when it finds damage) on a volume another driver mounted
+    /// afterwards, emptying the journal. Then condition 5 is the only evidence, and the check
+    /// is a subset of chkdsk: callers must say so instead of claiming the flag is ours.
+    ///
+    /// Leaks (`CheckReport.leaks`: clusters or records marked used that nothing uses, files
+    /// deleted while open and never released) do not block: they are consistent in the safe
+    /// direction and only keep some space unusable until chkdsk reclaims it. They are returned
+    /// so they can be shown.
+    ///
+    /// The copies of sizes and times in directory entries, which `finishWriting` would have
+    /// refreshed, are stale for the files the session changed after its last sync point
+    /// (`CheckReport.staleEntries`). File contents are never read by them, but Windows lists
+    /// directories from them (a file would show with its old size and time), and nothing would
+    /// correct them once the flag is gone. They are brought up to date from the records (the
+    /// same in-place update `finishWriting` does) before the flag is cleared.
+    ///
+    /// The flag is cleared last (flushed, then read back from the device). When that fails
+    /// halfway the original record is written back; the result tells which state the device
+    /// is in, or that it is not known (`.uncertain`). With `dryRun` nothing is ever written:
+    /// the result says whether the flag would be cleared (`.possible`); the device need not
+    /// be writable for that.
+    public func restoreWriteAccess(dryRun: Bool = false) -> WriteAccessRepair {
+        lock.lock(); defer { lock.unlock() }
+        func refused(_ why: WriteAccessRepair.Refusal, _ report: CheckReport? = nil, ours: Bool = false) -> WriteAccessRepair {
+            WriteAccessRepair(outcome: .refused(why), report: report, markedByThisDriver: ours)
+        }
+        guard isDirty else { return WriteAccessRepair(outcome: .notNeeded) }
+        if !dryRun && !dev.device.isWritable { return refused(.deviceReadOnly) }
+        // A session of this object is still open: `finishWriting` is what ends it.
+        if writing || !orphans.isEmpty { return refused(.sessionOpen) }
+        if hibernated() { return refused(.hibernated) }
+        if let why = logFileProblem() { return refused(.windowsJournal(why)) }
+        guard logFileIsReset() else { return refused(.markedByWindows) }
+        let ours = hasSessionMark()
+        let report: CheckReport
+        do { report = try checkReport() } catch { return refused(.checkFailed("\(error)"), ours: ours) }
+        guard report.problems.isEmpty else { return refused(.problemsFound, report, ours: ours) }
+        if dryRun { return WriteAccessRepair(outcome: .possible, report: report, markedByThisDriver: ours) }
+
+        let before = volumeFlags
+        let original: MFTRecord
+        do {
+            original = try readRecord(MFTRef.volume)
+            // The flag is still set while these go out: interrupted here, the volume is as it
+            // was (dirty, journal emptied), only with some copies already current.
+            if !report.staleEntries.isEmpty {
+                pendingDirUpdates.formUnion(report.staleEntries)
+                try flushDirectoryEntries()
+                try dev.flush()
+            }
+        } catch {
+            pendingDirUpdates.removeAll()
+            dev.discardDeferred()
+            clearRecordCache()
+            return refused(.writeFailed("\(error)"), report, ours: ours)
+        }
+        do {
+            sessionMark = false
+            try setVolumeFlags(before & ~0x0001)
+            try dev.flush()
+            // What counts is what the device holds now.
+            clearRecordCache()
+            guard deviceVolumeFlags().map({ $0 & 0x0001 == 0 }) == true else {
+                throw NTFSError.io("the dirty flag is still set after writing")
+            }
+        } catch {
+            // Part of it may have reached the device ($MFT's copy is written before
+            // $MFTMirr's). Nothing of it may be left waiting to be written later, and the
+            // record goes back as it was.
+            dev.discardDeferred()
+            clearRecordCache()
+            var putBack = false
+            do {
+                sessionMark = ours
+                try writeRecord(original)
+                try dev.flush()
+                putBack = true
+            } catch {
+                dev.discardDeferred()
+            }
+            sessionMark = false
+            clearRecordCache()
+            let now = deviceVolumeFlags()
+            volumeFlags = now ?? before
+            if putBack, let now, now & 0x0001 != 0 { return refused(.writeFailed("\(error)"), report, ours: ours) }
+            return WriteAccessRepair(outcome: .uncertain("\(error)"), report: report, markedByThisDriver: ours)
+        }
+        return WriteAccessRepair(outcome: .restored, report: report, markedByThisDriver: ours)
+    }
+
+    /// The volume flags as $Volume's record on the device has them now.
+    private func deviceVolumeFlags() -> UInt16? {
+        guard let info = try? file(MFTRef.volume).attribute(.volumeInformation), info.value.count >= 12 else { return nil }
+        return info.value.u16(10)
     }
 
     private func setVolumeFlags(_ flags: UInt16) throws {
@@ -156,6 +416,7 @@ extension NTFSVolume {
     func writeRecord(_ r: MFTRecord) throws {
         var out = r.bytes
         if Array(out[0..<4]) == Array("FILE".utf8) { out.put32(0x2C, UInt32(truncatingIfNeeded: r.number)) }
+        if r.number == MFTRef.volume { stampSessionMark(&out) }
         Fixup.protect(&out)
         let ofs = r.number * UInt64(recordSize)
         try writeNonResident(mftData, offset: ofs, bytes: out)

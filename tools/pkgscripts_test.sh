@@ -28,11 +28,13 @@ setup() {
   T="$WORK/$1"
   /bin/mkdir -p "$T/bin" "$T/run"
   : > "$T/log"; : > "$T/mounted"; echo 0 > "$T/mount_failures"
-  for c in awk grep cat sed tr; do
+  for c in awk grep cat sed tr; do   # sh: the finish job postinstall hands to launchd
     printf '#!/bin/sh\nexec /usr/bin/%s "$@"\n' "$c" > "$T/bin/$c"
   done
+  printf '#!/bin/sh\nexec /bin/sh "$@"\n' > "$T/bin/sh"
+  printf '#!/bin/sh\nexec /bin/cat "$@"\n' > "$T/bin/cat"
   # Commands that only log.
-  for c in pkill killall osascript open PlistBuddy pkgutil lsregister chown chmod mv ditto sleep; do
+  for c in pkill killall osascript open PlistBuddy pkgutil lsregister chown chmod mv ditto sleep touch; do
     printf '#!/bin/sh\necho "%s $*" >> "%s/log"\nexit 0\n' "$c" "$T" > "$T/bin/$c"
   done
   for c in pgrep kill; do   # nothing of these is running
@@ -50,6 +52,8 @@ case "\$2" in %Su) echo tester ;; %u) echo 501 ;; *) exec /usr/bin/stat "\$@" ;;
 EOF
   cat > "$T/bin/launchctl" <<EOF
 #!/bin/sh
+# bootstrap: launchd would start the finish job after Installer is done; run it right away.
+if [ "\$1" = bootstrap ]; then echo "launchctl \$*" >> "$T/log"; exec /bin/sh "$T/run/ntfsdrive-finish.sh"; fi
 [ "\$1" = asuser ] || { echo "launchctl \$*" >> "$T/log"; exit 0; }
 shift 2; exec "\$@"
 EOF
@@ -99,7 +103,7 @@ EOF
 # Copies a package script with every command redirected into $T/bin.
 prepare() {   # prepare <script> <name>
   /usr/bin/sed -E \
-    -e "s#/var/run/ntfsdrive-remount#$T/run/ntfsdrive-remount#g" \
+    -e "s#/var/run/#$T/run/#g" \
     -e "s#/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister#$T/bin/lsregister#g" \
     -e "s#(^|[^A-Za-z0-9_./-])/(usr/bin|usr/sbin|usr/libexec|bin|sbin)/([A-Za-z_]+)#\\1$T/bin/\\3#g" \
     "$1" > "$T/$2"

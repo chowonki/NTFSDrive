@@ -19,26 +19,21 @@ for dev in $(/sbin/mount | /usr/bin/awk '/fskit/ { print $1 }'); do
   fi
 done
 
-# 3. 앱: /Applications와 사용자별 응용 프로그램 폴더에 있는 것 (같은 ID로 찾음).
+# 3. 앱: /Applications와 사용자별 ~/Applications에 있는 것만 (다른 곳의 사본은 건드리지 않음).
 LSR=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-apps="/Applications/NTFS Drive.app"
-found=$(/usr/bin/mdfind "kMDItemCFBundleIdentifier == 'com.chowonki.NTFSDrive'" 2>/dev/null)
-OLDIFS=$IFS; IFS='
-'
-for app in $apps $found; do
-  case "$app" in /Applications/*.app|/Users/*/Applications/*.app) ;; *) continue ;; esac
-  [ -d "$app" ] || continue
+for app in "/Applications/NTFS Drive.app" /Users/*/"Applications/NTFS Drive.app"; do
+  [ -d "$app" ] && [ ! -L "$app" ] || continue
   id=$(/usr/libexec/PlistBuddy -c "Print CFBundleIdentifier" "$app/Contents/Info.plist" 2>/dev/null)
   [ "$id" = com.chowonki.NTFSDrive ] || continue
   "$LSR" -u "$app" >/dev/null 2>&1 || true
   /bin/rm -rf "$app" && say "지움: $app"
 done
-IFS=$OLDIFS
 
 # 4. 디스크 유틸리티의 NTFS 포맷. StorageKit은 실행 중 목록을 기억하므로 다시 띄운다.
 if [ -e /Library/Filesystems/ntfsdrive.fs ]; then
   /bin/rm -rf /Library/Filesystems/ntfsdrive.fs && say "지움: /Library/Filesystems/ntfsdrive.fs"
-  if pid=$(/usr/bin/pgrep -x -u root storagekitd); then
+  # 디스크 유틸리티가 다른 디스크를 지우거나 검사하는 중이면 건드리지 않는다 (목록은 다음 재시동 때 바뀜).
+  if pid=$(/usr/bin/pgrep -x -u root storagekitd) && ! /usr/bin/pgrep -P "$pid" >/dev/null; then
     /usr/bin/killall -TERM -u root storagekitd 2>/dev/null || true
     for i in 1 2 3 4 5 6 7 8 9 10; do /bin/kill -0 "$pid" 2>/dev/null || break; /bin/sleep 0.5; done
   fi
@@ -58,4 +53,7 @@ for home in /Users/*; do
     /bin/rm -rf "$home/$f" 2>/dev/null && say "지움: $home/$f" || say "지우지 못함: $home/$f"
   done
 done
+
+# 6. 설치 패키지의 기록.
+/usr/sbin/pkgutil --forget com.chowonki.NTFSDrive >/dev/null 2>&1 || true
 exit 0

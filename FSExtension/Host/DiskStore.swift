@@ -1,6 +1,7 @@
 import AppKit
 import DiskArbitration
 import Foundation
+import FSKit
 import Security
 
 /// One NTFS partition as Disk Arbitration describes it.
@@ -46,6 +47,16 @@ final class DiskStore: ObservableObject {
     @Published var alert: String?
     /// Set when checking a physical disk needs Full Disk Access first.
     @Published var needsFullDiskAccess = false
+    /// Whether the app has Full Disk Access now (re-read when the app becomes active).
+    @Published private(set) var fullDiskAccess = DiskStore.hasFullDiskAccess
+
+    func refreshFullDiskAccess() { fullDiskAccess = Self.hasFullDiskAccess }
+
+    nonisolated static func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
+    }
 
     /// Even as root, a command can open a physical disk's device only if the app it runs for
     /// has Full Disk Access (privacy protection follows the responsible app). The TCC database
@@ -58,7 +69,8 @@ final class DiskStore: ObservableObject {
 
     /// False (and asks for Full Disk Access) when `device` needs it and the app lacks it.
     private func canAccessDevice(_ device: String) -> Bool {
-        if access("/dev/\(device)", W_OK) == 0 || Self.hasFullDiskAccess { return true }
+        refreshFullDiskAccess()
+        if access("/dev/\(device)", W_OK) == 0 || fullDiskAccess { return true }
         needsFullDiskAccess = true
         return false
     }
@@ -182,18 +194,34 @@ final class DiskStore: ObservableObject {
 
     // MARK: Extension state
 
+    /// FSKit keeps its own on/off state per module (System Settings › Extensions › File System
+    /// Extensions); pluginkit's "+" can say enabled while FSKit refuses to mount ("Module … is
+    /// disabled"), e.g. after reinstalling. So FSKit is asked, and pluginkit only tells whether
+    /// the extension is registered at all.
     func refreshExtensionState() {
         Task.detached {
+            let enabled: Bool? = await withCheckedContinuation { cont in
+                FSClient.shared.fetchInstalledExtensions { ids, error in
+                    guard error == nil, let ids else { return cont.resume(returning: nil) }
+                    cont.resume(returning: ids.first { $0.bundleIdentifier == Self.extensionID }?.isEnabled ?? false)
+                }
+            }
             let out = (try? Self.run("/usr/bin/pluginkit", ["-m", "-A", "-i", Self.extensionID]).output) ?? ""
-            let line = out.split(separator: "\n").first { $0.contains(Self.extensionID) }
+            let registered = out.split(separator: "\n").first { $0.contains(Self.extensionID) }
             let state: ExtensionState
-            if let line { state = line.hasPrefix("+") ? .enabled : .disabled } else { state = .missing }
+            if registered == nil { state = .missing }
+            else if let enabled { state = enabled ? .enabled : .disabled }
+            else { state = registered!.hasPrefix("+") ? .enabled : .disabled }
             await MainActor.run { self.extensionState = state }
         }
     }
 
     static func openExtensionSettings() {
-        if let u = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") { NSWorkspace.shared.open(u) }
+        // Opens the "File System Extensions" list itself; the general Extensions page is the fallback.
+        let direct = URL(string: "x-apple.systempreferences:com.apple.ExtensionsPreferences?extensionPointIdentifier=com.apple.fskit.fsmodule")
+        let fallback = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
+        if let u = direct, NSWorkspace.shared.open(u) { return }
+        if let u = fallback { NSWorkspace.shared.open(u) }
     }
 
     // MARK: Actions
@@ -241,6 +269,7 @@ final class DiskStore: ObservableObject {
     /// Mounted again through NTFS Drive (for volumes another driver mounted read-only).
     func remount(_ d: NTFSDisk) {
         guard !isWorking(d) else { return }
+        guard d.isMounted else { return mount(d) }
         unmount(d) { [weak self] ok in if ok { self?.mount(d) } }
     }
 

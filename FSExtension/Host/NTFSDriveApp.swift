@@ -15,6 +15,7 @@ struct NTFSDriveApp: App {
                     store.refreshExtensionState()
                     store.refreshVolumes()
                     store.refreshFormatSupport()
+                    store.refreshFullDiskAccess()
                 }
         }
         .defaultSize(width: 620, height: 520)
@@ -41,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 struct ContentView: View {
     @EnvironmentObject private var store: DiskStore
+    @AppStorage("FullDiskAccessLater") private var fullDiskAccessLater = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -54,6 +56,11 @@ struct ContentView: View {
             ExtensionBanner()
                 .padding([.horizontal, .top], 16)
                 .padding(.bottom, 8)
+            if store.extensionState == .enabled && !store.fullDiskAccess && !fullDiskAccessLater {
+                FullDiskAccessBanner(later: $fullDiskAccessLater)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
             if store.disks.isEmpty {
                 EmptyState()
             } else {
@@ -72,11 +79,7 @@ struct ContentView: View {
             Text(store.alert ?? "")
         }
         .alert("전체 디스크 접근 권한이 필요합니다", isPresented: $store.needsFullDiskAccess) {
-            Button("설정 열기") {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                    NSWorkspace.shared.open(url)
-                }
-            }
+            Button("설정 열기") { DiskStore.openFullDiskAccessSettings() }
             Button("취소", role: .cancel) {}
         } message: {
             Text("macOS는 관리자 권한이 있어도 전체 디스크 접근 권한이 있는 앱만 디스크를 직접 검사할 수 있게 합니다. 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근 권한에서 NTFS Drive를 켠 뒤, 앱을 다시 열고 시도하세요. 디스크는 아직 건드리지 않았습니다.")
@@ -122,9 +125,8 @@ struct ExtensionBanner: View {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.title2)
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("1. 아래 버튼으로 시스템 설정의 ‘확장 프로그램’을 엽니다.")
-                    Text("2. 보기 방식을 ‘카테고리별’로 바꿉니다.")
-                    Text("3. ‘파일 시스템 확장 프로그램’의 ⓘ를 눌러 NTFS Drive를 켭니다.")
+                    Text("1. 아래 버튼으로 시스템 설정의 ‘파일 시스템 확장 프로그램’을 엽니다.")
+                    Text("2. 목록에서 NTFS Drive를 켜고 ‘완료’를 누릅니다.")
                 }
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -138,6 +140,35 @@ struct ExtensionBanner: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
         }
+    }
+}
+
+/// Asks for Full Disk Access, which the disk check needs (macOS has no prompt for it: the user
+/// turns it on in System Settings).
+struct FullDiskAccessBanner: View {
+    @Binding var later: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("전체 디스크 접근 권한을 켜 주세요").font(.headline)
+                    Text("디스크 검사에 필요합니다. 시스템 설정 › 개인정보 보호 및 보안 › 전체 디스크 접근 권한에서 NTFS Drive를 켜세요. 목록에 없으면 + 버튼으로 응용 프로그램 폴더의 NTFS Drive를 추가합니다.")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } icon: {
+                Image(systemName: "lock.shield").foregroundStyle(.blue).font(.title2)
+            }
+            HStack {
+                Button("시스템 설정 열기") { DiskStore.openFullDiskAccessSettings() }
+                    .buttonStyle(.borderedProminent)
+                Button("나중에") { later = true }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
     }
 }
 

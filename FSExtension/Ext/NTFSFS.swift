@@ -358,6 +358,9 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
     }
 
     var maximumLinkCount: Int { 1024 }
+    /// NTFS sizes are 64-bit. Without this, pathconf(_PC_FILESIZEBITS) is 0 and Finder refuses
+    /// to copy files over 4 GB onto the volume.
+    var maximumFileSizeInBits: Int { 64 }
     var maximumNameLength: Int { 255 }
     var restrictsOwnershipChanges: Bool { true }
     var truncatesLongNames: Bool { false }

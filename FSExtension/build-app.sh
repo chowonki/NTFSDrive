@@ -1,10 +1,18 @@
 #!/bin/zsh
-# NTFS Drive 빌드: Developer ID 서명 → (NOTARIZE=1이면) 공증·스테이플 → zip
+# NTFS Drive 빌드: Developer ID 서명 → 릴리스 파일(package-release.sh; NOTARIZE=1이면 공증) → INSTALL=1이면 설치
 set -euo pipefail
 setopt null_glob
 cd "$(dirname "$0")"
 
-if [[ "${INSTALL:-0}" == "1" ]] && mount | grep -q "(ntfs.*fskit"; then
+# NTFS Drive volumes (Apple's own NTFS also mounts through FSKit: tell them apart by bundle).
+ntfsdrive_mounted() {
+  local dev
+  for dev in $(mount | awk '/fskit/ { print $1 }'); do
+    [[ "$(diskutil info "$dev" 2>/dev/null | awk -F': *' '/Type \(Bundle\)/ { print $2 }')" == ntfsdrive ]] && return 0
+  done
+  return 1
+}
+if [[ "${INSTALL:-0}" == "1" ]] && ntfsdrive_mounted; then
   echo "NTFS Drive 볼륨이 연결돼 있습니다. 연결 해제 후 다시 실행하세요 (설치가 확장을 재시작함)." >&2
   exit 1
 fi
@@ -27,34 +35,7 @@ codesign --force --timestamp --options runtime --preserve-metadata=identifier,en
   --sign "$DEVID" "$APP"
 codesign --verify --strict --deep "$APP"
 codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "T998ZQDGUB"' "$FSB"
-VER=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP/Contents/Info.plist")
-ZIP="build/NTFSDrive-$VER.zip"
-DMG="build/NTFSDrive-$VER.dmg"
-PKG="build/NTFSDrive-Uninstall-$VER.pkg"
-rm -f build/NTFSDrive*.zip build/NTFSDrive*.dmg build/NTFSDrive*.sha256 build/NTFSDrive*.pkg
-rm -f "$ZIP"
-./build-uninstaller.sh "$VER" "$PKG"
-ditto -c -k --keepParent "$APP" "$ZIP"
-
-if [[ "${NOTARIZE:-0}" == "1" ]]; then
-  xcrun notarytool submit "$ZIP" --keychain-profile AppsPad --wait
-  xcrun stapler staple "$APP"
-  xcrun notarytool submit "$PKG" --keychain-profile AppsPad --wait
-  xcrun stapler staple "$PKG"
-  rm -f "$ZIP"
-  ditto -c -k --keepParent "$APP" "$ZIP"
-  # 디스크 이미지: 앱 + 응용 프로그램 폴더 바로가기, 서명·공증·스테이플
-  STAGE=$(mktemp -d)
-  ditto "$APP" "$STAGE/NTFS Drive.app"
-  ln -s /Applications "$STAGE/Applications"
-  cp "$PKG" "$STAGE/NTFS Drive 제거.pkg"
-  hdiutil create -quiet -volname "NTFS Drive $VER" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"
-  rm -rf "$STAGE"
-  codesign --sign "$DEVID" --timestamp "$DMG"
-  xcrun notarytool submit "$DMG" --keychain-profile AppsPad --wait
-  xcrun stapler staple "$DMG"
-  (cd build && shasum -a 256 "${ZIP:t}" "${DMG:t}" "${PKG:t}" > "NTFSDrive-$VER.sha256")
-fi
+./package-release.sh "$APP"
 # 빌드 폴더의 사본이 Launch Services에 남으면 FSKit이 확장을 못 띄움(-10814) → 해제
 LSR=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 for p in build/dd/Build/Intermediates.noindex/ArchiveIntermediates/NTFSDrive/InstallationBuildProductsLocation/Applications/*.app \
@@ -64,8 +45,13 @@ done
 
 if [[ "${INSTALL:-0}" == "1" ]]; then
   # Replacing the app re-registers the extension, which kills it under any mounted volume.
-  if mount | grep -q "(ntfs.*fskit"; then
+  if ntfsdrive_mounted; then
     echo "NTFS Drive 볼륨이 연결돼 있어 설치하지 않았습니다. 연결 해제 후 다시 실행하세요." >&2
+    exit 1
+  fi
+  # A copy installed by the .pkg is root's: that one is replaced with the new .pkg.
+  if [[ -e "/Applications/NTFS Drive.app" && ! -w "/Applications/NTFS Drive.app" ]]; then
+    echo "설치 패키지로 설치된 앱이라 바꾸지 않았습니다. 설치: sudo installer -pkg build/NTFSDrive-$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist").pkg -target /" >&2
     exit 1
   fi
   rm -rf "/Applications/NTFS Drive.app"

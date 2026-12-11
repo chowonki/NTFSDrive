@@ -13,6 +13,13 @@ public enum NTFSError: Error, CustomStringConvertible {
     case notEmpty
     case nameTooLong
     case readOnly(String)
+    /// The operation is refused for this item (e.g. a Windows link or placeholder): EPERM.
+    case notPermitted(String)
+    /// A value the volume can't store (e.g. a time outside the NTFS range): EINVAL.
+    case invalidArgument(String)
+    /// A value larger than the operation takes (an extended attribute over the size limit):
+    /// E2BIG.
+    case tooLarge(String)
 
     public var description: String {
         switch self {
@@ -28,6 +35,9 @@ public enum NTFSError: Error, CustomStringConvertible {
         case .notEmpty: return "directory not empty"
         case .nameTooLong: return "name too long"
         case .readOnly(let s): return "read-only: \(s)"
+        case .notPermitted(let s): return "not permitted: \(s)"
+        case .invalidArgument(let s): return "invalid argument: \(s)"
+        case .tooLarge(let s): return "too large: \(s)"
         }
     }
 
@@ -43,6 +53,9 @@ public enum NTFSError: Error, CustomStringConvertible {
         case .nameTooLong: return ENAMETOOLONG
         case .unsupported: return ENOTSUP
         case .readOnly: return EROFS
+        case .notPermitted: return EPERM
+        case .invalidArgument: return EINVAL
+        case .tooLarge: return E2BIG
         case .notNTFS, .corrupt: return EIO
         case .io: return EIO
         }
@@ -155,6 +168,70 @@ public final class AlignedDevice {
 
     public init(_ device: BlockDevice) { self.device = device }
 
+    // MARK: Undo
+
+    /// Old contents of the sectors written while an undo scope is open (sector index and
+    /// contents, in the order they were first written), so a failed multi-step change can be
+    /// put back exactly. Scopes nest: each keeps the sectors it saved itself.
+    private var undoJournal: [(UInt64, [UInt8])] = []
+    private var undoScopes: [(start: Int, saved: Set<UInt64>)] = []
+
+    /// Starts recording the old contents of every sector written from now on.
+    func beginUndo() { lock.withLock { undoScopes.append((undoJournal.count, [])) } }
+
+    /// Keeps the writes made since the matching `beginUndo` (an outer scope can still undo them).
+    func commitUndo() {
+        lock.withLock {
+            guard let top = undoScopes.popLast() else { return }
+            if undoScopes.isEmpty { undoJournal.removeAll() } else { undoScopes[undoScopes.count - 1].saved.formUnion(top.saved) }
+        }
+    }
+
+    /// Puts back every sector written since the matching `beginUndo`. The old contents become
+    /// pending metadata (written out with the next flush), like any deferred write.
+    func rollbackUndo() {
+        lock.withLock {
+            guard let top = undoScopes.popLast() else { return }
+            for (k, old) in undoJournal[top.start...].reversed() { dirty[k] = old }
+            undoJournal.removeSubrange(top.start...)
+            // Clusters allocated by the undone change are free again.
+            freedPending = true
+            if !dirty.isEmpty, !flushScheduled {
+                flushScheduled = true
+                flushQueue.asyncAfter(deadline: .now() + flushDelay) { [weak self] in
+                    guard let self else { return }
+                    self.lock.withLock {
+                        self.flushScheduled = false
+                        try? self.writeDirty()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Saves the current contents of the sectors in `start..<end` (sector aligned) that the
+    /// innermost undo scope has not saved yet. Called with the lock held.
+    private func saveForUndo(start: UInt64, end: UInt64) throws {
+        guard !undoScopes.isEmpty else { return }
+        let ss = UInt64(sectorSize)
+        let top = undoScopes.count - 1
+        var k = start / ss
+        while k < end / ss {
+            guard !undoScopes[top].saved.contains(k) else { k += 1; continue }
+            // A run of sectors not saved yet: read it in one go.
+            var n: UInt64 = 1
+            while k + n < end / ss, !undoScopes[top].saved.contains(k + n) { n += 1 }
+            var buf = [UInt8](repeating: 0, count: Int(n * ss))
+            try buf.withUnsafeMutableBytes { try device.readAligned(at: k * ss, into: $0) }
+            overlay(&buf, start: k * ss)
+            for i in 0..<n {
+                undoJournal.append((k + i, Array(buf[Int(i * ss)..<Int((i + 1) * ss)])))
+                undoScopes[top].saved.insert(k + i)
+            }
+            k += n
+        }
+    }
+
     public func read(at offset: UInt64, count: Int) throws -> [UInt8] {
         guard count > 0 else { return [] }
         let ss = UInt64(sectorSize)
@@ -185,12 +262,15 @@ public final class AlignedDevice {
     }
 
     /// Writes straight to the device (file data).
-    public func write(at offset: UInt64, bytes: [UInt8]) throws {
+    /// `undo: false` skips saving the old contents for an open undo scope (for clusters that were
+    /// free when the scope began: undoing frees them again, so their contents don't matter).
+    public func write(at offset: UInt64, bytes: [UInt8], undo: Bool = true) throws {
         guard !bytes.isEmpty else { return }
         let ss = UInt64(sectorSize)
         let start = offset / ss * ss
         let end = (offset + UInt64(bytes.count) + ss - 1) / ss * ss
         try lock.withLock {
+            if undo { try saveForUndo(start: start, end: end) }
             if freedPending {
                 try writeDirty()
                 try device.flush()
@@ -220,6 +300,7 @@ public final class AlignedDevice {
         let start = offset / ss * ss
         let end = (offset + UInt64(bytes.count) + ss - 1) / ss * ss
         try lock.withLock {
+            try saveForUndo(start: start, end: end)
             var buf: [UInt8]
             if start == offset && end == offset + UInt64(bytes.count) {
                 buf = bytes

@@ -25,10 +25,14 @@ enum AttrEncode {
         return b
     }
 
+    /// A non-resident attribute record. With `compressedSize` (compressed and sparse attributes)
+    /// the header is the 0x48-byte form whose field at 0x40 holds the bytes actually allocated
+    /// (Windows reads it as TotalAllocated in the fragment with lowest VCN 0; other fragments
+    /// carry the same header with 0 there, as Windows and ntfs-3g write them).
     static func nonResident(type: UInt32, name: [UInt16], runs: [Run], lowestVCN: Int64, highestVCN: Int64,
                             allocatedSize: UInt64, dataSize: UInt64, initializedSize: UInt64,
-                            instance: UInt16, flags: UInt16 = 0) -> [UInt8] {
-        let nameOfs = 0x40
+                            instance: UInt16, flags: UInt16 = 0, compressedSize: UInt64? = nil) -> [UInt8] {
+        let nameOfs = compressedSize == nil ? 0x40 : 0x48
         let mpOfs = align8(nameOfs + 2 * name.count)
         let mp = Runlist.encode(runs)
         let len = align8(mpOfs + mp.count)
@@ -47,9 +51,32 @@ enum AttrEncode {
         b.put64(0x28, allocatedSize)
         b.put64(0x30, dataSize)
         b.put64(0x38, initializedSize)
+        if let c = compressedSize { b.put64(0x40, c) }
         for (i, c) in name.enumerated() { b.put16(nameOfs + 2 * i, c) }
         b.replaceSubrange(mpOfs..<mpOfs + mp.count, with: mp)
         return b
+    }
+}
+
+/// Name order of attributes of one type within a record (and in an attribute list): NTFS
+/// collation, case-insensitive through the standard $UpCase table, then case-sensitive.
+enum AttrCollation {
+    static let upcase: [UInt16] = {
+        let b = NTFSFormatter.upcaseTable()
+        var t = (0..<(b.count / 2)).map { b.u16(2 * $0) }
+        if t.count < 65536 { t += (t.count..<65536).map { UInt16($0) } }
+        return t
+    }()
+
+    static func compare(_ a: [UInt16], _ b: [UInt16]) -> Int {
+        let n = min(a.count, b.count)
+        for i in 0..<n {
+            let x = upcase[Int(a[i])], y = upcase[Int(b[i])]
+            if x != y { return x < y ? -1 : 1 }
+        }
+        if a.count != b.count { return a.count < b.count ? -1 : 1 }
+        for i in 0..<n where a[i] != b[i] { return a[i] < b[i] ? -1 : 1 }
+        return 0
     }
 }
 
@@ -64,16 +91,31 @@ struct RecordEditor {
     var bytesAllocated: Int { Int(b.u32(0x1C)) }
     var free: Int { bytesAllocated - bytesInUse }
 
+    /// A new attribute instance number: the record's next one, skipping numbers attributes of
+    /// the record still use (after the 16-bit counter wraps), since instances must be unique
+    /// within a record (an attribute list tells attributes apart by them).
     mutating func nextInstance() -> UInt16 {
-        let i = b.u16(0x28)
+        let used = Set(attributeHeaders().map(\.instance))
+        var i = b.u16(0x28)
+        var tries = 0
+        while used.contains(i), tries < 0x10000 { i &+= 1; tries += 1 }
         b.put16(0x28, i &+ 1)
         return i
+    }
+
+    /// Length of the attribute record at `p`, nil when it is damaged (too short or running past
+    /// the bytes in use) — the walks below stop there instead of looping or reading out of bounds.
+    func attrLength(at p: Int) -> Int? {
+        let len = Int(b.u32(p + 4))
+        guard len >= 0x18, p + len <= bytesInUse else { return nil }
+        let nameEnd = Int(b.u16(p + 10)) + 2 * Int(b[p + 9])
+        return nameEnd <= len ? len : nil
     }
 
     /// Offset of the end marker (0xFFFFFFFF).
     var endOffset: Int {
         var p = Int(b.u16(0x14))
-        while p + 8 <= bytesInUse, b.u32(p) != AttrType.end.rawValue { p += Int(b.u32(p + 4)) }
+        while p + 8 <= bytesInUse, b.u32(p) != AttrType.end.rawValue, let len = attrLength(at: p) { p += len }
         return p
     }
 
@@ -89,7 +131,10 @@ struct RecordEditor {
         b.put32(0x18, UInt32(bytesInUse + delta))
     }
 
-    /// Inserts an attribute keeping attributes sorted by (type, name). Returns its offset.
+    /// Inserts an attribute keeping attributes sorted by type, then name in NTFS collation
+    /// (case-insensitive through $UpCase, then case-sensitive; unnamed first), the order
+    /// Windows, chkdsk and ntfs-3g expect: their lookups stop at the first attribute that sorts
+    /// after the name sought. Returns its offset.
     @discardableResult
     mutating func insert(_ attr: [UInt8]) throws -> Int {
         let type = attr.u32(0)
@@ -100,11 +145,12 @@ struct RecordEditor {
             let t = b.u32(p)
             if t == AttrType.end.rawValue { break }
             if t > type { break }
+            guard let len = attrLength(at: p) else { break }
             if t == type {
                 let n = b.utf16(p + Int(b.u16(p + 10)), count: Int(b[p + 9]))
-                if n.lexicographicallyPrecedes(name) == false && n != name { break }
+                if AttrCollation.compare(n, name) > 0 { break }
             }
-            p += Int(b.u32(p + 4))
+            p += len
         }
         try replace(at: p, oldLength: 0, with: attr)
         return p
@@ -121,8 +167,9 @@ struct RecordEditor {
         while p + 8 <= bytesInUse {
             let t = b.u32(p)
             if t == AttrType.end.rawValue { return nil }
+            guard let len = attrLength(at: p) else { return nil }
             if t == type, b.utf16(p + Int(b.u16(p + 10)), count: Int(b[p + 9])) == name { return p }
-            p += Int(b.u32(p + 4))
+            p += len
         }
         return nil
     }
@@ -133,8 +180,9 @@ struct RecordEditor {
         while p + 8 <= bytesInUse {
             let t = b.u32(p)
             if t == AttrType.end.rawValue { break }
+            guard let len = attrLength(at: p) else { break }
             if t == type { out.append(p) }
-            p += Int(b.u32(p + 4))
+            p += len
         }
         return out
     }

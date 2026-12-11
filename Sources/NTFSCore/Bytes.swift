@@ -39,15 +39,41 @@ extension String {
 public enum NTFSTime {
     static let unixEpochOffset: UInt64 = 116_444_736_000_000_000
 
+    /// Largest valid NTFS time (Windows FILETIME is a signed 64-bit count).
+    static let maxTime = UInt64(Int64.max)
+    /// Seconds from 1601-01-01 to 1970-01-01.
+    static let epochSeconds = Int64(unixEpochOffset / 10_000_000)
+
+    /// Converts an NTFS time to a Unix timespec. Times before 1970 give a negative tv_sec (0 is
+    /// 1601-01-01); values past the FILETIME range are treated as the largest valid time.
     public static func toTimespec(_ t: UInt64) -> timespec {
-        if t < unixEpochOffset { return timespec(tv_sec: 0, tv_nsec: 0) }
-        let d = t - unixEpochOffset
-        return timespec(tv_sec: Int(d / 10_000_000), tv_nsec: Int(d % 10_000_000) * 100)
+        let ticks = Int64(min(t, maxTime))
+        // ticks ≥ 0, so this is a floor division and tv_nsec stays in 0..<10^9.
+        let sec = ticks / 10_000_000 - epochSeconds, rem = ticks % 10_000_000
+        return timespec(tv_sec: Int(sec), tv_nsec: Int(rem) * 100)
     }
 
+    /// The NTFS time for a Unix timespec, saturated to the representable range (1601 … 30828).
     public static func from(_ ts: timespec) -> UInt64 {
-        let sec = max(0, ts.tv_sec)
-        return UInt64(sec) * 10_000_000 + UInt64(max(0, ts.tv_nsec)) / 100 + unixEpochOffset
+        (try? convert(ts)) ?? (ts.tv_sec < 0 ? 0 : maxTime)
+    }
+
+    /// The NTFS time for a Unix timespec; times NTFS can't represent (before 1601 or past the
+    /// FILETIME range) are rejected with EINVAL instead of being stored as something else.
+    public static func validated(_ ts: timespec) throws -> UInt64 {
+        try convert(ts)
+    }
+
+    private static func convert(_ ts: timespec) throws -> UInt64 {
+        // Whole seconds since 1601, then 100 ns ticks; every step is overflow-checked.
+        let (sec1601, o1) = Int64(ts.tv_sec).addingReportingOverflow(epochSeconds)
+        let nsec = Int64(min(max(0, ts.tv_nsec), 999_999_999))
+        guard !o1 else { throw NTFSError.invalidArgument("time outside the NTFS range") }
+        guard sec1601 >= 0 else { throw NTFSError.invalidArgument("time before 1601") }
+        let (ticks, o2) = sec1601.multipliedReportingOverflow(by: 10_000_000)
+        let (total, o3) = ticks.addingReportingOverflow(nsec / 100)
+        guard !o2, !o3 else { throw NTFSError.invalidArgument("time past the NTFS range") }
+        return UInt64(total)
     }
 
     public static func now() -> UInt64 {

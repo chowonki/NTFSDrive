@@ -27,6 +27,50 @@ func bsdName(_ argument: String) -> String? {
     return String(name)
 }
 
+/// Refuses a whole disk that carries a partition map, which formatting would wipe out (every
+/// partition on it would be lost). This must run BEFORE the exclusive write open: opening a whole
+/// disk O_RDWR|O_EXLOCK makes IOKit tear down its partition-scheme children, and from then on the
+/// disk reports itself as a leaf. Returns whether `name` is a whole disk.
+func refuseDiskWithPartitions(_ name: String) -> Bool {
+    guard let match = IOBSDNameMatching(kIOMainPortDefault, 0, name) else { fail("/dev/\(name): no such disk") }
+    let media = IOServiceGetMatchingService(kIOMainPortDefault, match)
+    guard media != 0 else { fail("/dev/\(name): no such disk") }
+    defer { IOObjectRelease(media) }
+    guard IOObjectConformsTo(media, kIOMediaClass) != 0 else { fail("/dev/\(name) is not a disk") }
+    let leaf = IORegistryEntryCreateCFProperty(media, kIOMediaLeafKey as CFString, kCFAllocatorDefault, 0)?
+        .takeRetainedValue() as? Bool
+    let whole = IORegistryEntryCreateCFProperty(media, kIOMediaWholeKey as CFString, kCFAllocatorDefault, 0)?
+        .takeRetainedValue() as? Bool
+    // Leaf is false while a partition scheme has published child media; also look for any IOMedia
+    // below this one in case the flag is stale.
+    var childMedia = false
+    var iterator: io_iterator_t = 0
+    if IORegistryEntryCreateIterator(media, kIOServicePlane, IOOptionBits(kIORegistryIterateRecursively), &iterator) == KERN_SUCCESS {
+        defer { IOObjectRelease(iterator) }
+        while case let child = IOIteratorNext(iterator), child != 0 {
+            if IOObjectConformsTo(child, kIOMediaClass) != 0 { childMedia = true }
+            IOObjectRelease(child)
+            if childMedia { break }
+        }
+    }
+    guard leaf == true, !childMedia else { fail("/dev/\(name) has partitions; format one of them", EX_USAGE) }
+    return whole == true
+}
+
+/// Second line of defence for a whole disk, read through the opened node: refuses a disk whose
+/// first sectors hold a GPT header or an MBR partition table (IOKit may not have recognised the
+/// scheme, or it may have appeared since the check above).
+func refusePartitionMapOnDisk(_ name: String, fd: Int32, sectorSize: UInt32) {
+    let size = Int(sectorSize)
+    var buffer = [UInt8](repeating: 0, count: size * 2)
+    let n = buffer.withUnsafeMutableBytes { pread(fd, $0.baseAddress, size * 2, 0) }
+    guard n == size * 2 else { fail("/dev/\(name): \(String(cString: strerror(errno)))") }
+    // A GPT header at LBA 1, or an MBR partition table (shared with the FSKit format path).
+    if NTFSFormatter.partitionMap(firstSectors: buffer, sectorSize: size) != nil {
+        fail("/dev/\(name) has partitions; format one of them", EX_USAGE)
+    }
+}
+
 /// IOMedia facts for `name` that must match the opened node; returns the partition start in sectors.
 func checkMedia(_ name: String, fd: Int32, sectorSize: UInt32) -> UInt32 {
     var st = stat()
@@ -42,8 +86,6 @@ func checkMedia(_ name: String, fd: Int32, sectorSize: UInt32) -> UInt32 {
           (property(kIOBSDMajorKey) as? Int).map({ Int32($0) == (st.st_rdev >> 24) & 0xff }) == true,
           (property(kIOBSDMinorKey) as? Int).map({ Int32($0) == st.st_rdev & 0xffffff }) == true
     else { fail("/dev/\(name) changed while opening it") }
-    // A whole disk with partitions would lose its partition map: format leaves (partitions) only.
-    guard property(kIOMediaLeafKey) as? Bool == true else { fail("/dev/\(name) has partitions; format one of them", EX_USAGE) }
     guard property(kIOMediaWritableKey) as? Bool == true else { fail("/dev/\(name) is read-only") }
 
     if let session = DASessionCreate(kCFAllocatorDefault),
@@ -85,12 +127,15 @@ while !args.isEmpty {
 guard operands.count == 1, let name = bsdName(operands[0]) else {
     fail("usage: newfs_ntfsdrive [-v volume-name] /dev/diskN[sM]", EX_USAGE)
 }
+// Names are stored precomposed (NFC), as Windows expects; the limit counts UTF-16 units of that form.
+label = label.precomposedStringWithCanonicalMapping
 guard label.utf16.count <= NTFSFormatter.maxLabelLength else {
     fail("volume names are at most \(NTFSFormatter.maxLabelLength) characters", EX_DATAERR)
 }
 
 // The buffered block node accepts any buffer address; O_EXLOCK keeps other writers out.
 let path = "/dev/\(name)"
+let isWholeDisk = refuseDiskWithPartitions(name)
 let fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK)
 guard fd >= 0 else { fail("\(path): \(String(cString: strerror(errno)))") }
 var sectorSize: UInt32 = 0
@@ -100,6 +145,7 @@ guard ioctl(fd, 0x40046418 /* DKIOCGETBLOCKSIZE */, &sectorSize) == 0,
       [512, 4096].contains(sectorSize), blockCount > 0
 else { fail("\(path): unsupported sector size or size") }
 let hiddenSectors = checkMedia(name, fd: fd, sectorSize: sectorSize)
+if isWholeDisk { refusePartitionMapOnDisk(name, fd: fd, sectorSize: sectorSize) }
 // Synchronous writes: on the buffered node a failed write would otherwise only be noticed (or
 // not at all) long after write() returned, and Disk Utility would report a good erase.
 _ = fcntl(fd, F_SETFL, (fcntl(fd, F_GETFL) & ~O_NONBLOCK) | O_SYNC)

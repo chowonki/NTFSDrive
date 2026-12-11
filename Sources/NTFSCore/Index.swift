@@ -25,6 +25,8 @@ struct IndexEntry {
     }
 
     static func parse(_ b: [UInt8], from start: Int, to end: Int) throws -> [IndexEntry] {
+        // The node header's offsets come from disk: keep the entries inside the buffer.
+        guard start >= 0, start <= end, end <= b.count else { throw NTFSError.corrupt("index node header") }
         var out: [IndexEntry] = []
         var p = start
         while p + 16 <= end {
@@ -64,24 +66,68 @@ extension NTFSVolume {
     }
 
     static let i30: [UInt16] = Array("$I30".utf16)
+    /// Deepest index tree accepted. Real trees are a few levels deep; a longer chain of blocks
+    /// is damage, and walking it recursively would exhaust a worker thread's stack.
+    static let maxIndexDepth = 64
 
     func indexInfo(_ dir: NTFSFile) throws -> IndexInfo {
         guard dir.isDirectory, let root = dir.attribute(.indexRoot, name: Self.i30) else { throw NTFSError.notDirectory }
         let v = root.value
         guard v.count >= 0x20 else { throw NTFSError.corrupt("$INDEX_ROOT") }
         let blockSize = Int(v.u32(8))
+        guard blockSize >= 256, blockSize <= 65536, blockSize & (blockSize - 1) == 0 else {
+            throw NTFSError.corrupt("index block size \(blockSize) in record \(dir.record)")
+        }
         let hdr = 0x10
         let entries = try IndexEntry.parse(v, from: hdr + Int(v.u32(hdr)), to: hdr + Int(v.u32(hdr + 4)))
-        return IndexInfo(root: root, rootEntries: entries, rootHasChildren: v[hdr + 12] & 1 != 0, blockSize: blockSize,
-                         allocation: dir.attribute(.indexAllocation, name: Self.i30),
-                         bitmap: dir.attribute(.bitmap, name: Self.i30),
-                         vcnSize: blockSize >= clusterSize ? clusterSize : 512)
+        let info = IndexInfo(root: root, rootEntries: entries, rootHasChildren: v[hdr + 12] & 1 != 0, blockSize: blockSize,
+                             allocation: dir.attribute(.indexAllocation, name: Self.i30),
+                             bitmap: dir.attribute(.bitmap, name: Self.i30),
+                             vcnSize: blockSize >= clusterSize ? clusterSize : 512)
+        try checkIndexSizes(info, record: dir.record)
+        return info
+    }
+
+    /// Bytes of $BITMAP an index needs for its allocation (8-byte multiples, as NTFS keeps it).
+    func indexBitmapBytes(_ info: IndexInfo) -> Int {
+        let blocks = Int((info.allocation?.dataSize ?? 0) / UInt64(info.blockSize))
+        return align8((blocks + 7) / 8)
+    }
+
+    /// An index's $INDEX_ALLOCATION must be real clusters on the volume and its $BITMAP about
+    /// as large as the allocation needs: both are read and rewritten whole, so a damaged size
+    /// must be an error, not a buffer of that size (or a loop over that many blocks).
+    func checkIndexSizes(_ info: IndexInfo, record: UInt64) throws {
+        if let a = info.allocation {
+            guard a.nonResident, !a.isCompressed, !a.isSparse else {
+                throw NTFSError.corrupt("index allocation of record \(record) is not plain clusters")
+            }
+            let cs = UInt64(clusterSize)
+            let clusters = a.runs.reduce(UInt64(0)) { $0 + ($1.lcn != nil ? UInt64($1.length) : 0) }
+            guard a.dataSize <= boot.totalClusters * cs, a.runs.allSatisfy({ $0.lcn != nil }), a.dataSize <= clusters * cs else {
+                throw NTFSError.corrupt("index allocation size \(a.dataSize) in record \(record)")
+            }
+        }
+        if let bm = info.bitmap {
+            // Room for an allocation twice as large: Windows never shrinks the bitmap.
+            let limit = max(indexBitmapBytes(info), 8) * 2 + 4096
+            guard bm.size <= UInt64(limit) else { throw NTFSError.corrupt("index bitmap size \(bm.size) in record \(record)") }
+        }
     }
 
     func readIndexBlock(_ info: IndexInfo, vcn: Int64) throws -> IndexBlock {
         guard let alloc = info.allocation else { throw NTFSError.corrupt("sub-node without $INDEX_ALLOCATION") }
+        // The block must lie inside the allocation (vcnSize ≤ 64 KB, so a VCN below this bound
+        // can't overflow the multiplication).
+        let blockBytes = UInt64(info.blockSize)
+        guard vcn >= 0, alloc.dataSize >= blockBytes,
+              UInt64(vcn) <= (alloc.dataSize - blockBytes) / UInt64(info.vcnSize) else {
+            throw NTFSError.corrupt("index sub-node VCN \(vcn) outside the allocation")
+        }
         var b = try readNonResident(alloc, offset: UInt64(vcn) * UInt64(info.vcnSize), count: info.blockSize)
-        guard Array(b[0..<4]) == Array("INDX".utf8) else { throw NTFSError.corrupt("INDX signature at vcn \(vcn)") }
+        guard b.count == info.blockSize, Array(b[0..<4]) == Array("INDX".utf8) else {
+            throw NTFSError.corrupt("INDX signature at vcn \(vcn)")
+        }
         try Fixup.apply(&b)
         let h = IndexBlock.headerOffset
         let entries = try IndexEntry.parse(b, from: h + Int(b.u32(h)), to: h + Int(b.u32(h + 4)))
@@ -94,29 +140,52 @@ extension NTFSVolume {
         let info = try indexInfo(dir)
         var out: [DirEntry] = []
         var visited = Set<Int64>()
-        func walk(_ entries: [IndexEntry]) throws {
+        func walk(_ entries: [IndexEntry], depth: Int) throws {
+            guard depth < Self.maxIndexDepth else { throw NTFSError.corrupt("index too deep") }
             for e in entries {
                 if let s = e.subnode {
                     guard !visited.contains(s) else { throw NTFSError.corrupt("index loop") }
                     visited.insert(s)
-                    try walk(try readIndexBlock(info, vcn: s).entries)
+                    try walk(try readIndexBlock(info, vcn: s).entries, depth: depth + 1)
                 }
                 if !e.isLast, let fn = FileNameAttr(e.key), fn.namespace != 2 {
                     out.append(DirEntry(reference: e.reference, fileName: fn))
                 }
             }
         }
-        try walk(info.rootEntries)
+        try walk(info.rootEntries, depth: 0)
         return out
     }
 
-    /// Finds a name in a directory: an exact (case-sensitive) match first, so case-only twins in
-    /// case-sensitive folders resolve correctly, then case-insensitively like Windows.
-    public func lookup(_ dir: NTFSFile, name: String) throws -> DirEntry {
+    /// Finds a name (as macOS gives it) in a directory. Every stored form the name may have
+    /// (`NTFSNames.candidates`: as given, NFC, NFD, with and without the Windows-safe stand-ins)
+    /// is tried exactly (case-sensitive) first, so case-only or normalization-only twins resolve
+    /// to the entry spelled the same way, then case-insensitively like Windows.
+    /// With `record`, an entry of that file wins over other matches (the caller already knows
+    /// which file it means).
+    public func lookup(_ dir: NTFSFile, name: String, record: UInt64? = nil) throws -> DirEntry {
         lock.lock(); defer { lock.unlock() }
-        let want = name.utf16Units
-        if let e = try? lookup(dir, units: want, exact: true) { return e }
-        return try lookup(dir, units: want, exact: false)
+        let candidates = NTFSNames.candidates(name)
+        var first: DirEntry?
+        for exact in [true, false] {
+            for want in candidates {
+                let e: DirEntry
+                do { e = try lookup(dir, units: want, exact: exact) } catch NTFSError.notFound { continue }
+                if record == nil || e.record == record { return e }
+                if first == nil { first = e }
+            }
+        }
+        if let e = first { return e }
+        // The caller knows the file: its name in this directory as listed (a name no candidate
+        // reproduces, e.g. one holding a stand-in for a lone surrogate that is also a real
+        // private-use character).
+        if let rec = record, let f = try? file(rec) {
+            for fn in f.fileNames where fn.namespace != 2 && fn.parentRecord == dir.record
+                && Array(NTFSNames.displayName(fn.name).utf16) == Array(name.utf16) {
+                if let e = try? lookup(dir, units: fn.name, exact: true), e.record == rec { return e }
+            }
+        }
+        throw NTFSError.notFound
     }
 
     private func lookup(_ dir: NTFSFile, units want: [UInt16], exact: Bool) throws -> DirEntry {
@@ -156,6 +225,42 @@ extension NTFSVolume {
             if x != y { return x < y ? -1 : 1 }
         }
         return a.count == b.count ? 0 : (a.count < b.count ? -1 : 1)
+    }
+
+    // MARK: Snapshot and use under one lock
+
+    /// Lists a directory by record: the directory is read and listed under one hold of the
+    /// volume lock, so a concurrent change (a block split, a root pushed down) can't leave the
+    /// listing walking a stale root. Returns the directory as listed.
+    public func list(dirRecord: UInt64) throws -> (dir: NTFSFile, entries: [DirEntry]) {
+        lock.lock(); defer { lock.unlock() }
+        let d = try file(dirRecord)
+        return (d, try list(d))
+    }
+
+    /// Looks a name up in a directory given by record, and loads the file it names, under one
+    /// hold of the volume lock (see `list(dirRecord:)`).
+    public func lookup(dirRecord: UInt64, name: String, record: UInt64? = nil) throws -> (entry: DirEntry, file: NTFSFile) {
+        lock.lock(); defer { lock.unlock() }
+        let e = try lookup(try file(dirRecord), name: name, record: record)
+        return (e, try file(e.record))
+    }
+
+    /// Reads a file's unnamed $DATA by record, with its current runlist (under the volume lock,
+    /// so a concurrent truncate can't free the clusters being read). `sequence` makes sure the
+    /// record still holds that file.
+    public func read(record: UInt64, sequence: UInt16?, offset: UInt64, count: Int) throws -> [UInt8] {
+        lock.lock(); defer { lock.unlock() }
+        let f = try file(record)
+        if let s = sequence, f.sequence != s { throw NTFSError.notFound }
+        guard let d = f.data else { return [] }
+        return try read(d, offset: offset, count: count)
+    }
+
+    /// Runs `body` holding the volume lock, so several calls see one state of the volume.
+    public func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock(); defer { lock.unlock() }
+        return try body()
     }
 
     /// Resolves a "/"-separated path from the root.

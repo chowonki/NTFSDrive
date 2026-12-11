@@ -78,6 +78,14 @@ struct ContentView: View {
         } message: {
             Text(store.alert ?? "")
         }
+        .alert("디스크가 연결 해제된 상태입니다",
+               isPresented: Binding(get: { store.mountOffer != nil }, set: { if !$0 { store.mountOffer = nil } }),
+               presenting: store.mountOffer) { offer in
+            Button("연결") { store.mountOffer = nil; store.mount(bsdName: offer.id) }
+            Button("닫기", role: .cancel) { store.mountOffer = nil }
+        } message: { offer in
+            Text(offer.message)
+        }
         .alert("전체 디스크 접근 권한이 필요합니다", isPresented: $store.needsFullDiskAccess) {
             Button("설정 열기") { DiskStore.openFullDiskAccessSettings() }
             Button("취소", role: .cancel) {}

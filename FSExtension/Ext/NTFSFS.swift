@@ -1,5 +1,7 @@
 import Foundation
 import FSKit
+import IOKit
+import IOKit.storage
 import os
 
 let log = Logger(subsystem: "com.chowonki.NTFSDrive.ntfs", category: "fs")
@@ -161,15 +163,22 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, FSMa
         guard r.isWritable else { throw POSIXError(.EROFS) }
         let args = options.taskOptions
         var label = ""
-        if let i = args.firstIndex(of: "-v"), i + 1 < args.count { label = args[i + 1] }
+        // Stored precomposed (NFC), as Windows writes names; the limit counts that form.
+        if let i = args.firstIndex(of: "-v"), i + 1 < args.count { label = args[i + 1].precomposedStringWithCanonicalMapping }
         guard label.utf16.count <= NTFSFormatter.maxLabelLength else { throw POSIXError(.ENAMETOOLONG) }
+        // Never a whole disk with a partition map: formatting it would wipe every partition on
+        // it (`newfs_fskit -t ntfsdrive /dev/diskN`). Same checks as newfs_ntfsdrive.
+        try Self.refusePartitionedDisk(r, task: task)
+        // The partition's start goes into the boot sector's "hidden sectors", as newfs_ntfsdrive
+        // and Windows write it.
+        let hiddenSectors = Self.partitionStart(bsdName: r.bsdName, sectorSize: r.blockSize)
         let progress = Progress(totalUnitCount: 100)
         log.info("format \(r.bsdName, privacy: .public) label=\(label, privacy: .public) block=\(r.blockSize) count=\(r.blockCount) phys=\(r.physicalBlockSize)")
         DispatchQueue.global(qos: .userInitiated).async {
             var failure: (any Error)?
             do {
                 task.logMessage("NTFS: \(r.bsdName) 포맷 중…")
-                try NTFSFormatter.format(FSKitDevice(r, maintenance: true), options: .init(label: label)) { f in
+                try NTFSFormatter.format(FSKitDevice(r, maintenance: true), options: .init(label: label, hiddenSectors: hiddenSectors)) { f in
                     progress.completedUnitCount = Int64(f * 100)
                 }
                 task.logMessage("NTFS: 포맷 완료")
@@ -183,6 +192,61 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, FSMa
             task.didComplete(error: failure)
         }
         return progress
+    }
+}
+
+extension NTFSFileSystem {
+    /// Refuses (EBUSY) a whole disk that carries partitions: IOKit shows child media (or a
+    /// whole disk that isn't a leaf), or its first sectors hold a GPT header or an MBR
+    /// partition table (IOKit may not have recognised the scheme, or tore it down when the
+    /// disk was opened for formatting).
+    static func refusePartitionedDisk(_ r: FSBlockDeviceResource, task: FSTask) throws {
+        func refuse(_ why: String) throws -> Never {
+            task.logMessage("NTFS: \(r.bsdName)에 파티션이 있습니다(\(why)). 디스크 전체가 아니라 파티션 하나를 포맷하세요.")
+            log.error("format \(r.bsdName, privacy: .public) refused: \(why, privacy: .public)")
+            throw POSIXError(.EBUSY)
+        }
+        var whole = false
+        if let match = IOBSDNameMatching(kIOMainPortDefault, 0, r.bsdName) {
+            let media = IOServiceGetMatchingService(kIOMainPortDefault, match)
+            if media != 0 {
+                defer { IOObjectRelease(media) }
+                func flag(_ key: String) -> Bool? {
+                    IORegistryEntryCreateCFProperty(media, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool
+                }
+                whole = flag(kIOMediaWholeKey) == true
+                var childMedia = false
+                var iterator: io_iterator_t = 0
+                if IORegistryEntryCreateIterator(media, kIOServicePlane, IOOptionBits(kIORegistryIterateRecursively), &iterator) == KERN_SUCCESS {
+                    defer { IOObjectRelease(iterator) }
+                    while case let child = IOIteratorNext(iterator), child != 0 {
+                        if IOObjectConformsTo(child, kIOMediaClass) != 0 { childMedia = true }
+                        IOObjectRelease(child)
+                        if childMedia { break }
+                    }
+                }
+                if childMedia || (whole && flag(kIOMediaLeafKey) != true) { try refuse("IOKit") }
+            }
+        }
+        // A whole disk (or one IOKit can't describe): look at the first sectors themselves.
+        guard whole || r.bsdName.range(of: "s[0-9]+$", options: .regularExpression) == nil else { return }
+        let sector = Int(max(r.blockSize, 512))
+        var first = [UInt8](repeating: 0, count: 2 * sector)
+        try first.withUnsafeMutableBytes { try FSKitDevice(r, maintenance: true).readAligned(at: 0, into: $0) }
+        if let kind = NTFSFormatter.partitionMap(firstSectors: first, sectorSize: sector) { try refuse(kind) }
+    }
+
+    /// The start of a partition in sectors, from its IOMedia "Base" (as newfs_ntfsdrive reads
+    /// it); 0 for a whole disk, or when it can't be read or doesn't fit the 32-bit field.
+    static func partitionStart(bsdName: String, sectorSize: UInt64) -> UInt32 {
+        guard sectorSize > 0, let match = IOBSDNameMatching(kIOMainPortDefault, 0, bsdName) else { return 0 }
+        let media = IOServiceGetMatchingService(kIOMainPortDefault, match)
+        guard media != 0 else { return 0 }
+        defer { IOObjectRelease(media) }
+        guard let base = IORegistryEntryCreateCFProperty(media, kIOMediaBaseKey as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? UInt64, base % sectorSize == 0 else { return 0 }
+        let start = base / sectorSize
+        return start > UInt64(UInt32.max) ? 0 : UInt32(start)
     }
 }
 
@@ -212,13 +276,16 @@ func posix(_ e: any Error) -> any Error {
 final class NTFSItem: FSItem, @unchecked Sendable {
     let record: UInt64
     var sequence: UInt16
+    /// A real directory (a directory symbolic link is a directory record, but a link here).
     var isDirectory: Bool
+    var isSymlink: Bool
     var parent: UInt64
 
-    init(record: UInt64, sequence: UInt16, isDirectory: Bool, parent: UInt64) {
+    init(record: UInt64, sequence: UInt16, isDirectory: Bool, isSymlink: Bool = false, parent: UInt64) {
         self.record = record
         self.sequence = sequence
-        self.isDirectory = isDirectory
+        self.isDirectory = isDirectory && !isSymlink
+        self.isSymlink = isSymlink
         self.parent = parent
         super.init()
     }
@@ -231,23 +298,25 @@ final class NTFSItem: FSItem, @unchecked Sendable {
 // MARK: - Volume
 
 final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperations, FSVolume.OpenCloseOperations,
-                          @unchecked Sendable {
+                          FSVolume.XattrOperations, FSVolume.RenameOperations, @unchecked Sendable {
     let ntfs: NTFSVolume
     private let lock = NSRecursiveLock()
+    /// The items the kernel holds (handed out by lookup/create, dropped at reclaim), so a file
+    /// has one item at a time. Listings don't add to it: the kernel never sees their objects
+    /// and would never reclaim them. Bounded by the kernel's vnode cache.
     private var items: [UInt64: NTFSItem] = [:]
     /// Records currently open (FSKit open/close); an open file that loses its last name is kept
     /// as an orphan until the kernel reclaims its item.
     private var openRecords: Set<UInt64> = []
     private var orphaned: Set<UInt64> = []
-    /// Directory cookies: token -> name of the last entry handed out, so a listing resumes after
-    /// that name even when entries were added or removed in between (rm -rf deletes as it reads).
-    private var cookieNames: [UInt64: [UInt16]] = [:]
-    private var cookieOrder: [UInt64] = []
-    private var nextCookie: UInt64 = 1
+    /// Directory cookies carry their own position (see `DirectoryCookies`): a listing can always
+    /// be resumed, however many other listings run meanwhile.
+    private let cookies: DirectoryCookies
     private let root: NTFSItem
 
     init(ntfs: NTFSVolume, serial: UInt64) {
         self.ntfs = ntfs
+        cookies = DirectoryCookies(sortKey: { [unowned ntfs] in ntfs.collationKey($0) })
         root = NTFSItem(record: MFTRef.root, sequence: 0, isDirectory: true, parent: MFTRef.root)
         let name = ntfs.volumeName.isEmpty ? "NTFS" : ntfs.volumeName
         super.init(volumeID: FSVolume.Identifier(uuid: UUID.ntfs(serial: serial)), volumeName: FSFileName(string: name))
@@ -263,28 +332,13 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         return f
     }
 
-    /// Finds `name` in `dir`: exactly as given first (so an NFC/NFD pair of distinct files
-    /// resolves to the right one), then NFC (what this driver writes), then NFD (what some other
-    /// drivers wrote). With `record`, the entry for that file wins among the candidates.
-    private func resolve(_ name: String, in dir: NTFSFile, record: UInt64? = nil) throws -> DirEntry {
-        var tried = Set<String>()
-        var first: DirEntry?
-        for cand in [name, name.precomposedStringWithCanonicalMapping, name.decomposedStringWithCanonicalMapping]
-        where tried.insert(cand).inserted {
-            let e: DirEntry
-            do { e = try ntfs.lookup(dir, name: cand) } catch NTFSError.notFound { continue }
-            if record == nil || e.record == record { return e }
-            if first == nil { first = e }
-        }
-        if let e = first { return e }
-        throw NTFSError.notFound
-    }
-
-    private func item(record: UInt64, sequence: UInt16, isDirectory: Bool, parent: UInt64) -> NTFSItem {
+    /// The item for a file the kernel is about to hold (lookup, create).
+    private func item(for f: NTFSFile, parent: UInt64) -> NTFSItem {
         locked {
-            if let it = items[record], it.sequence == sequence { it.parent = parent; return it }
-            let it = NTFSItem(record: record, sequence: sequence, isDirectory: isDirectory, parent: parent)
-            items[record] = it
+            let link = f.linkTag != nil
+            if let it = items[f.record], it.sequence == f.sequence { it.parent = parent; return it }
+            let it = NTFSItem(record: f.record, sequence: f.sequence, isDirectory: f.isDirectory, isSymlink: link, parent: parent)
+            items[f.record] = it
             return it
         }
     }
@@ -294,26 +348,35 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         e.record == dir || (dir == MFTRef.root && e.record < MFTRef.firstUser && e.name.hasPrefix("$"))
     }
 
-    private func attributes(of f: NTFSFile, item: NTFSItem) -> FSItem.Attributes {
+    /// A file's attributes; `parent` is the directory it was reached through.
+    private func attributes(of f: NTFSFile, parent: UInt64) -> FSItem.Attributes {
         let a = FSItem.Attributes()
-        let ro = f.fileAttributes & FileAttr.readOnly != 0
-        a.type = f.isDirectory ? .directory : .file
-        a.mode = f.isDirectory ? UInt32(S_IFDIR | 0o755) : UInt32(S_IFREG | (ro ? 0o444 : 0o644))
-        a.linkCount = f.isDirectory ? 2 : UInt32(max(1, f.fileNames.filter { $0.namespace != 2 }.count))
+        let link = f.linkTag != nil
+        let dir = f.isDirectory && !link
+        // Read-only files show without write permission (not as immutable, see MacFlags);
+        // other permissions aren't stored.
+        let ro = !dir && f.fileAttributes & FileAttr.readOnly != 0
+        a.type = link ? .symlink : dir ? .directory : .file
+        a.mode = link ? UInt32(S_IFLNK | 0o755) : dir ? UInt32(S_IFDIR | 0o755) : UInt32(S_IFREG | (ro ? 0o444 : 0o644))
+        a.linkCount = dir ? 2 : UInt32(max(1, f.fileNames.filter { $0.namespace != 2 }.count))
         a.uid = getuid()
         a.gid = getgid()
-        a.size = f.size
-        a.allocSize = f.allocatedSize
-        a.fileID = FSItem.Identifier(rawValue: item.fileID) ?? .invalid
-        a.parentID = FSItem.Identifier(rawValue: item.record == MFTRef.root ? FSItem.Identifier.parentOfRoot.rawValue
-                                                                              : NTFSItem.fileID(item.parent)) ?? .invalid
+        if link {
+            // A link's size is the length of its target, as lstat reports it.
+            a.size = UInt64(((try? ntfs.linkTarget(f)) ?? nil)?.utf8.count ?? 0)
+            a.allocSize = 0
+        } else {
+            a.size = f.size
+            a.allocSize = f.allocatedSize
+        }
+        a.fileID = FSItem.Identifier(rawValue: NTFSItem.fileID(f.record)) ?? .invalid
+        a.parentID = FSItem.Identifier(rawValue: f.record == MFTRef.root ? FSItem.Identifier.parentOfRoot.rawValue
+                                                                         : NTFSItem.fileID(parent)) ?? .invalid
         a.birthTime = NTFSTime.toTimespec(f.created)
         a.modifyTime = NTFSTime.toTimespec(f.modified)
         a.changeTime = NTFSTime.toTimespec(f.changed)
         a.accessTime = NTFSTime.toTimespec(f.accessed)
-        var flags: UInt32 = 0
-        if f.fileAttributes & FileAttr.hidden != 0 { flags |= UInt32(UF_HIDDEN) }
-        a.flags = flags
+        a.flags = MacFlags.flags(fileAttributes: f.fileAttributes, isDirectory: f.isDirectory)
         return a
     }
 
@@ -323,10 +386,14 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         let c = FSVolume.SupportedCapabilities()
         c.supportsPersistentObjectIDs = true
         c.supports64BitObjectIDs = true
+        c.supportsSymbolicLinks = true
+        c.supportsHardLinks = false
         c.supportsHiddenFiles = true
         c.supports2TBFiles = true
         c.supportsSparseFiles = true
         c.supportsFastStatFS = true
+        // Locking (UF_IMMUTABLE) sets the read-only attribute (files only, see MacFlags).
+        c.doesNotSupportImmutableFiles = false
         c.doesNotSupportSettingFilePermissions = true
         c.caseFormat = .insensitiveCasePreserving
         return c
@@ -357,13 +424,15 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         return r
     }
 
-    var maximumLinkCount: Int { 1024 }
+    /// Hard links can't be made here (files from Windows may still have several names).
+    var maximumLinkCount: Int { 1 }
     /// NTFS sizes are 64-bit. Without this, pathconf(_PC_FILESIZEBITS) is 0 and Finder refuses
     /// to copy files over 4 GB onto the volume.
     var maximumFileSizeInBits: Int { 64 }
     var maximumNameLength: Int { 255 }
     var restrictsOwnershipChanges: Bool { true }
     var truncatesLongNames: Bool { false }
+    var maximumXattrSize: Int { MacXattr.maxSize }
 
     // MARK: Lifecycle
 
@@ -392,6 +461,21 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         ntfs.releaseAllOrphans()
         try? ntfs.finishWriting()
         replyHandler(nil)
+    }
+
+    // MARK: Volume name
+
+    /// Finder / `diskutil rename`: the NTFS label ($VOLUME_NAME), NFC, at most 32 UTF-16 units.
+    func setVolumeName(_ name: FSFileName, replyHandler: @escaping (FSFileName?, (any Error)?) -> Void) {
+        guard let s = name.string else { return replyHandler(nil, POSIXError(.EINVAL)) }
+        do {
+            let stored = try ntfs.setVolumeName(s)
+            let n = FSFileName(string: stored.isEmpty ? "NTFS" : stored)
+            self.name = n
+            replyHandler(n, nil)
+        } catch {
+            replyHandler(nil, posix(error))
+        }
     }
 
     // MARK: Open / close
@@ -424,12 +508,11 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
                     replyHandler: @escaping (FSItem?, FSFileName?, (any Error)?) -> Void) {
         guard let dir = directory as? NTFSItem, let s = name.string else { return replyHandler(nil, nil, POSIXError(.ENOENT)) }
         do {
-            let d = try ntfs.file(dir.record)
-            let e = try resolve(s, in: d)
+            // The directory is read and searched under one engine lock (a concurrent create
+            // could otherwise split the blocks a stale root points at).
+            let (e, f) = try ntfs.lookup(dirRecord: dir.record, name: s)
             if Self.hidden(e, in: dir.record) { return replyHandler(nil, nil, POSIXError(.ENOENT)) }
-            let f = try ntfs.file(e.record)
-            let it = item(record: f.record, sequence: f.sequence, isDirectory: f.isDirectory, parent: dir.record)
-            replyHandler(it, FSFileName(string: e.name), nil)
+            replyHandler(item(for: f, parent: dir.record), FSFileName(string: e.name), nil)
         } catch {
             replyHandler(nil, nil, posix(error))
         }
@@ -456,47 +539,60 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         guard let it = item as? NTFSItem else { return replyHandler(nil, POSIXError(.ENOENT)) }
         do {
             let f = try liveFile(it)
-            replyHandler(attributes(of: f, item: it), nil)
+            replyHandler(attributes(of: f, parent: it.parent), nil)
         } catch {
             replyHandler(nil, posix(error))
         }
+    }
+
+    /// Applies what a request asks for and returns what was used. Stored: size (files), the
+    /// four times (a modification time earlier than the creation time moves that back, as on
+    /// APFS), a file's write permission as the read-only attribute (chmod a-w / u+w), flags
+    /// (UF_HIDDEN; UF_IMMUTABLE sets read-only; see `MacFlags`). Ownership, the other mode bits
+    /// and backup/added times are accepted without being stored, as before.
+    private func apply(_ req: FSItem.SetAttributesRequest, record r: UInt64, sequence seq: UInt16,
+                       isDirectory: Bool, isSymlink: Bool) throws -> FSItem.Attribute {
+        var consumed: FSItem.Attribute = []
+        // Setting the size of a directory or link is ignored (FSKit's contract).
+        if req.isValid(.size), !isDirectory, !isSymlink {
+            // An unchanged size changes nothing (not even the times, as POSIX has it).
+            if try ntfs.file(r).size != req.size { try ntfs.truncate(record: r, sequence: seq, size: req.size) }
+            consumed.insert(.size)
+        }
+        let times: [FSItem.Attribute] = [.birthTime, .modifyTime, .accessTime, .changeTime]
+        if times.contains(where: { req.isValid($0) }) {
+            // Times NTFS can't hold (before 1601, past 30828) are refused with EINVAL.
+            func t(_ a: FSItem.Attribute, _ ts: timespec) throws -> UInt64? { req.isValid(a) ? try NTFSTime.validated(ts) : nil }
+            try ntfs.setTimesFromMac(record: r, sequence: seq, created: try t(.birthTime, req.birthTime),
+                                     modified: try t(.modifyTime, req.modifyTime),
+                                     accessed: try t(.accessTime, req.accessTime),
+                                     changed: try t(.changeTime, req.changeTime))
+            for a in times where req.isValid(a) { consumed.insert(a) }
+        }
+        if req.isValid(.mode) {
+            if !isDirectory && !isSymlink { try ntfs.setMacMode(record: r, sequence: seq, mode: req.mode) }
+            consumed.insert(.mode)
+        }
+        if req.isValid(.flags) {
+            // After the mode, so UF_IMMUTABLE in the same request wins. Unsupported protections
+            // (append-only, a locked folder …) fail with ENOTSUP.
+            try ntfs.setMacFlags(record: r, sequence: seq, flags: req.flags)
+            consumed.insert(.flags)
+        }
+        for a: FSItem.Attribute in [.uid, .gid, .backupTime, .addedTime, .inhibitKernelOffloadedIO] where req.isValid(a) {
+            consumed.insert(a)
+        }
+        return consumed
     }
 
     func setAttributes(_ newAttributes: FSItem.SetAttributesRequest, on item: FSItem,
                        replyHandler: @escaping (FSItem.Attributes?, (any Error)?) -> Void) {
         guard let it = item as? NTFSItem else { return replyHandler(nil, POSIXError(.ENOENT)) }
         do {
-            let r = it.record
-            let seq = it.sequence
             _ = try liveFile(it)
-            var consumed: FSItem.Attribute = []
-            if newAttributes.isValid(.size) {
-                guard !it.isDirectory else { throw POSIXError(.EISDIR) }
-                try ntfs.truncate(record: r, sequence: seq, size: newAttributes.size)
-                consumed.insert(.size)
-            }
-            let times: [FSItem.Attribute] = [.birthTime, .modifyTime, .accessTime, .changeTime]
-            if times.contains(where: { newAttributes.isValid($0) }) {
-                func t(_ a: FSItem.Attribute, _ ts: timespec) -> UInt64? { newAttributes.isValid(a) ? NTFSTime.from(ts) : nil }
-                try ntfs.setTimes(record: r, sequence: seq, created: t(.birthTime, newAttributes.birthTime),
-                                  modified: t(.modifyTime, newAttributes.modifyTime),
-                                  accessed: t(.accessTime, newAttributes.accessTime),
-                                  changed: t(.changeTime, newAttributes.changeTime))
-                for a in times where newAttributes.isValid(a) { consumed.insert(a) }
-            }
-            if newAttributes.isValid(.flags) {
-                let hidden = newAttributes.flags & UInt32(UF_HIDDEN) != 0
-                try ntfs.setFileAttributes(record: r, sequence: seq, set: hidden ? FileAttr.hidden : 0, clear: hidden ? 0 : FileAttr.hidden)
-                consumed.insert(.flags)
-            }
-            if newAttributes.isValid(.mode), !it.isDirectory {
-                let ro = newAttributes.mode & 0o222 == 0
-                try ntfs.setFileAttributes(record: r, sequence: seq, set: ro ? FileAttr.readOnly : 0, clear: ro ? 0 : FileAttr.readOnly)
-                consumed.insert(.mode)
-            }
-            consumed.formUnion([.uid, .gid, .backupTime, .addedTime, .inhibitKernelOffloadedIO])
-            newAttributes.consumedAttributes = consumed
-            replyHandler(attributes(of: try liveFile(it), item: it), nil)
+            newAttributes.consumedAttributes = try apply(newAttributes, record: it.record, sequence: it.sequence,
+                                                         isDirectory: it.isDirectory, isSymlink: it.isSymlink)
+            replyHandler(attributes(of: try liveFile(it), parent: it.parent), nil)
         } catch {
             replyHandler(nil, posix(error))
         }
@@ -507,52 +603,49 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
                             replyHandler: @escaping (FSDirectoryVerifier, (any Error)?) -> Void) {
         guard let dir = directory as? NTFSItem, dir.isDirectory else { return replyHandler(verifier, POSIXError(.ENOTDIR)) }
         do {
-            let d = try ntfs.file(dir.record)
-            let entries = try ntfs.list(d).filter { !Self.hidden($0, in: dir.record) }
-            var index = 0
-            if cookie.rawValue != 0 {
-                guard let after = locked({ cookieNames[cookie.rawValue] }) else { throw POSIXError(.EINVAL) }
-                // Resume right after that exact entry when it is still there (case-only twins may
-                // be stored in either order); otherwise after where it would sort.
-                if let i = entries.firstIndex(where: { $0.fileName.name == after }) { index = i + 1 }
-                else { index = entries.firstIndex(where: { ntfs.compareNames($0.fileName.name, after) > 0 }) ?? entries.count }
+            // Read and listed under one engine lock (see `NTFSVolume.list(dirRecord:)`).
+            let (d, listed) = try ntfs.list(dirRecord: dir.record)
+            // The verifier follows the directory's change time (set by every entry added or
+            // removed). Cookies stay valid across changes, so a different one is no error.
+            let current = FSDirectoryVerifier(rawValue: max(1, d.changed))
+            // Without attributes, "." and ".." come first (FSKit's contract); the root is its
+            // own parent.
+            if attributes == nil, cookie.rawValue < DirectoryCookies.afterDotDot {
+                if cookie.rawValue == 0 {
+                    guard packer.packEntry(name: FSFileName(string: "."), itemType: .directory,
+                                           itemID: FSItem.Identifier(rawValue: NTFSItem.fileID(dir.record)) ?? .invalid,
+                                           nextCookie: FSDirectoryCookie(rawValue: DirectoryCookies.afterDot), attributes: nil)
+                    else { return replyHandler(current, nil) }
+                }
+                let parent = dir.record == MFTRef.root ? MFTRef.root
+                    : (d.fileNames.first { $0.namespace != 2 }?.parentRecord ?? dir.parent)
+                guard packer.packEntry(name: FSFileName(string: ".."), itemType: .directory,
+                                       itemID: FSItem.Identifier(rawValue: NTFSItem.fileID(parent)) ?? .invalid,
+                                       nextCookie: FSDirectoryCookie(rawValue: DirectoryCookies.afterDotDot), attributes: nil)
+                else { return replyHandler(current, nil) }
             }
+            let entries = listed.filter { !Self.hidden($0, in: dir.record) }
+            var index = cookie.rawValue <= DirectoryCookies.afterDotDot ? 0
+                : cookies.resumeIndex(cookie.rawValue, entries: entries.map(\.fileName.name), compare: ntfs.collate)
             while index < entries.count {
                 let e = entries[index]
-                index += 1
                 var attrs: FSItem.Attributes?
-                var itemID = FSItem.Identifier(rawValue: NTFSItem.fileID(e.record)) ?? .invalid
-                var isDir = e.isDirectory
+                let itemID = FSItem.Identifier(rawValue: NTFSItem.fileID(e.record)) ?? .invalid
+                var type: FSItem.ItemType = e.isLink ? .symlink : e.isDirectory ? .directory : .file
                 if attributes != nil, let f = try? ntfs.file(e.record) {
-                    let it = item(record: f.record, sequence: f.sequence, isDirectory: f.isDirectory, parent: dir.record)
-                    attrs = self.attributes(of: f, item: it)
-                    itemID = FSItem.Identifier(rawValue: it.fileID) ?? .invalid
-                    isDir = f.isDirectory
+                    // Built from the record without adding an item to `items`.
+                    let a = self.attributes(of: f, parent: dir.record)
+                    attrs = a
+                    type = a.type
                 }
-                let token = remember(e.fileName.name)
-                let ok = packer.packEntry(name: FSFileName(string: e.name), itemType: isDir ? .directory : .file,
-                                          itemID: itemID, nextCookie: FSDirectoryCookie(rawValue: token),
-                                          attributes: attrs)
-                if !ok { break }
+                let next = cookies.cookie(after: index, name: e.fileName.name)
+                guard packer.packEntry(name: FSFileName(string: e.name), itemType: type, itemID: itemID,
+                                       nextCookie: FSDirectoryCookie(rawValue: next), attributes: attrs) else { break }
+                index += 1
             }
-            replyHandler(FSDirectoryVerifier(rawValue: 1), nil)
+            replyHandler(current, nil)
         } catch {
             replyHandler(verifier, posix(error))
-        }
-    }
-
-    /// Hands out a cookie token for "resume after this name" (bounded table, oldest dropped).
-    private func remember(_ name: [UInt16]) -> UInt64 {
-        locked {
-            let t = nextCookie
-            nextCookie += 1
-            cookieNames[t] = name
-            cookieOrder.append(t)
-            if cookieOrder.count > 65536 {
-                for old in cookieOrder.prefix(16384) { cookieNames[old] = nil }
-                cookieOrder.removeFirst(16384)
-            }
-            return t
         }
     }
 
@@ -560,11 +653,13 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
 
     func read(from item: FSItem, at offset: off_t, length: Int, into buffer: FSMutableFileDataBuffer,
               replyHandler: @escaping (Int, (any Error)?) -> Void) {
-        guard let it = item as? NTFSItem, !it.isDirectory else { return replyHandler(0, POSIXError(.EISDIR)) }
+        guard let it = item as? NTFSItem, !it.isDirectory, !it.isSymlink else { return replyHandler(0, POSIXError(.EISDIR)) }
+        guard offset >= 0, length >= 0 else { return replyHandler(0, POSIXError(.EINVAL)) }
         do {
-            let f = try liveFile(it)
-            guard let d = f.data else { return replyHandler(0, nil) }
-            let data = try ntfs.read(d, offset: UInt64(offset), count: min(length, buffer.length))
+            // The runlist is read and used under one engine lock (a concurrent truncate could
+            // otherwise free the clusters being read).
+            let data = try ntfs.read(record: it.record, sequence: it.sequence, offset: UInt64(offset),
+                                     count: min(length, buffer.length))
             buffer.withUnsafeMutableBytes { dst in
                 data.withUnsafeBytes { src in if !data.isEmpty { dst.baseAddress!.copyMemory(from: src.baseAddress!, byteCount: data.count) } }
             }
@@ -575,7 +670,8 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
     }
 
     func write(contents: Data, to item: FSItem, at offset: off_t, replyHandler: @escaping (Int, (any Error)?) -> Void) {
-        guard let it = item as? NTFSItem, !it.isDirectory else { return replyHandler(0, POSIXError(.EISDIR)) }
+        guard let it = item as? NTFSItem, !it.isDirectory, !it.isSymlink else { return replyHandler(0, POSIXError(.EISDIR)) }
+        guard offset >= 0 else { return replyHandler(0, POSIXError(.EINVAL)) }
         do {
             try ntfs.write(record: it.record, sequence: it.sequence, offset: UInt64(offset), bytes: [UInt8](contents))
             replyHandler(contents.count, nil)
@@ -586,6 +682,19 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
 
     // MARK: Changes
 
+    /// Applies the attributes a new item was created with. If that fails, the item is removed
+    /// again, so a create either happens with its attributes or not at all.
+    private func applyNew(_ req: FSItem.SetAttributesRequest, to f: NTFSFile, named name: String, in dir: NTFSItem,
+                          isSymlink: Bool) throws -> FSItem.Attribute {
+        do {
+            return try apply(req, record: f.record, sequence: f.sequence, isDirectory: f.isDirectory && !isSymlink,
+                             isSymlink: isSymlink)
+        } catch {
+            try? ntfs.remove(from: dir.record, name: name, expect: f.reference)
+            throw error
+        }
+    }
+
     func createItem(named name: FSFileName, type: FSItem.ItemType, inDirectory directory: FSItem,
                     attributes newAttributes: FSItem.SetAttributesRequest,
                     replyHandler: @escaping (FSItem?, FSFileName?, (any Error)?) -> Void) {
@@ -594,25 +703,36 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         do {
             let s = try Self.name(name)
             let f = try ntfs.create(in: dir.record, name: s, directory: type == .directory)
-            let it = item(record: f.record, sequence: f.sequence, isDirectory: f.isDirectory, parent: dir.record)
-            newAttributes.consumedAttributes = [.mode, .uid, .gid, .flags, .modifyTime, .accessTime, .changeTime,
-                                                .birthTime, .backupTime, .addedTime, .size]
-            replyHandler(it, FSFileName(string: s), nil)
+            newAttributes.consumedAttributes = try applyNew(newAttributes, to: f, named: s, in: dir, isSymlink: false)
+            replyHandler(item(for: try ntfs.file(f.record), parent: dir.record), FSFileName(string: s), nil)
         } catch {
             replyHandler(nil, nil, posix(error))
         }
     }
 
-    /// File names are stored precomposed (NFC), as Windows expects.
+    /// File names are stored precomposed (NFC, keeping singletons and CJK compatibility
+    /// ideographs as typed, see `NTFSNames.normalized`), as Windows expects; the engine also
+    /// maps characters Windows refuses (see `NTFSNames`) and refuses Windows device names
+    /// (EINVAL).
     private static func name(_ n: FSFileName) throws -> String {
         guard let s = n.string, !s.isEmpty, s != ".", s != ".." else { throw POSIXError(.EINVAL) }
-        return s.precomposedStringWithCanonicalMapping
+        return NTFSNames.normalized(s)
     }
 
+    /// A symbolic link: a Windows symbolic link reparse point (see `SymlinkCodec`).
     func createSymbolicLink(named name: FSFileName, inDirectory directory: FSItem,
                             attributes newAttributes: FSItem.SetAttributesRequest, linkContents contents: FSFileName,
                             replyHandler: @escaping (FSItem?, FSFileName?, (any Error)?) -> Void) {
-        replyHandler(nil, nil, POSIXError(.ENOTSUP))
+        guard let dir = directory as? NTFSItem else { return replyHandler(nil, nil, POSIXError(.ENOENT)) }
+        guard let target = contents.string else { return replyHandler(nil, nil, POSIXError(.EINVAL)) }
+        do {
+            let s = try Self.name(name)
+            let f = try ntfs.createSymlink(in: dir.record, name: s, target: target)
+            newAttributes.consumedAttributes = try applyNew(newAttributes, to: f, named: s, in: dir, isSymlink: true)
+            replyHandler(item(for: try ntfs.file(f.record), parent: dir.record), FSFileName(string: s), nil)
+        } catch {
+            replyHandler(nil, nil, posix(error))
+        }
     }
 
     func createLink(to item: FSItem, named name: FSFileName, inDirectory directory: FSItem,
@@ -621,7 +741,13 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
     }
 
     func readSymbolicLink(_ item: FSItem, replyHandler: @escaping (FSFileName?, (any Error)?) -> Void) {
-        replyHandler(nil, POSIXError(.EINVAL))
+        guard let it = item as? NTFSItem, it.isSymlink else { return replyHandler(nil, POSIXError(.EINVAL)) }
+        do {
+            guard let target = try ntfs.linkTarget(record: it.record, sequence: it.sequence) else { throw POSIXError(.EINVAL) }
+            replyHandler(FSFileName(string: target), nil)
+        } catch {
+            replyHandler(nil, posix(error))
+        }
     }
 
     func removeItem(_ item: FSItem, named name: FSFileName, fromDirectory directory: FSItem,
@@ -631,10 +757,12 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         }
         do {
             // Act on exactly the item the kernel resolved (by stored name and reference).
-            let e = try resolve(s, in: try ntfs.file(dir.record), record: it.record)
             let keep = keepOpen(it)
             do {
-                try ntfs.remove(from: dir.record, name: e.name, expect: MFTRef.make(it.record, it.sequence), keepOpen: keep)
+                try ntfs.withLock {
+                    let e = try ntfs.lookup(dirRecord: dir.record, name: s, record: it.record).entry
+                    try ntfs.remove(from: dir.record, name: e.name, expect: MFTRef.make(it.record, it.sequence), keepOpen: keep)
+                }
             } catch {
                 if keep { _ = locked { orphaned.remove(MFTRef.make(it.record, it.sequence)) } }
                 throw error
@@ -653,21 +781,23 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         do {
             let newName = try Self.name(destinationName)
             guard let s = sourceName.string else { throw POSIXError(.EINVAL) }
-            let e = try resolve(s, in: try ntfs.file(src.record), record: it.record)
-            // The entry being replaced, exactly as stored (it may differ in normalization).
-            var targetName: String?
-            var targetExpect: UInt64?
-            if let over = overItem as? NTFSItem, let d = destinationName.string {
-                let t = try resolve(d, in: try ntfs.file(dst.record), record: over.record)
-                targetName = t.name
-                targetExpect = MFTRef.make(over.record, over.sequence)
-            }
             let over = overItem as? NTFSItem
             let keepTarget = over.map { keepOpen($0) } ?? false
             do {
-                try ntfs.rename(from: src.record, name: e.name, to: dst.record, newName: newName,
-                                replace: overItem != nil, expect: MFTRef.make(it.record, it.sequence),
-                                targetName: targetName, targetExpect: targetExpect, keepTargetOpen: keepTarget)
+                // Resolved and renamed under one engine lock.
+                try ntfs.withLock {
+                    let e = try ntfs.lookup(dirRecord: src.record, name: s, record: it.record).entry
+                    // The entry being replaced, exactly as stored (it may differ in normalization).
+                    var targetName: String?
+                    var targetExpect: UInt64?
+                    if let over, let d = destinationName.string {
+                        targetName = try ntfs.lookup(dirRecord: dst.record, name: d, record: over.record).entry.name
+                        targetExpect = MFTRef.make(over.record, over.sequence)
+                    }
+                    try ntfs.rename(from: src.record, name: e.name, to: dst.record, newName: newName,
+                                    replace: overItem != nil, expect: MFTRef.make(it.record, it.sequence),
+                                    targetName: targetName, targetExpect: targetExpect, keepTargetOpen: keepTarget)
+                }
             } catch {
                 if keepTarget, let o = over { _ = locked { orphaned.remove(MFTRef.make(o.record, o.sequence)) } }
                 throw error
@@ -676,6 +806,61 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
             replyHandler(FSFileName(string: newName), nil)
         } catch {
             replyHandler(nil, posix(error))
+        }
+    }
+
+    // MARK: Extended attributes
+
+    /// Extended attributes live in named streams (see `MacXattr`), so macOS doesn't write
+    /// "._name" files. A missing attribute is ENOATTR. ENOTSUP is never returned: the kernel
+    /// takes it as "no native extended attributes" and falls back to a "._name" file that the
+    /// volume's getxattr/listxattr never read; anything unsupported is EINVAL instead (a value
+    /// too large is E2BIG, a full record ENOSPC).
+    private func xattrError(_ e: any Error, missing: POSIXError.Code = .ENOATTR) -> any Error {
+        if case NTFSError.notFound = e { return POSIXError(missing) }
+        let p = posix(e)
+        if let x = p as? POSIXError, x.code == .ENOTSUP { return POSIXError(.EINVAL) }
+        return p
+    }
+
+    func getXattr(named name: FSFileName, of item: FSItem, replyHandler: @escaping (Data?, (any Error)?) -> Void) {
+        guard let it = item as? NTFSItem, let n = name.string else { return replyHandler(nil, POSIXError(.EINVAL)) }
+        do {
+            // Read under the engine lock by record: a snapshot taken first could name clusters
+            // a concurrent setxattr freed and another write reused.
+            guard let v = try ntfs.xattr(record: it.record, sequence: it.sequence, name: n) else { throw POSIXError(.ENOATTR) }
+            replyHandler(Data(v), nil)
+        } catch NTFSError.notFound {
+            replyHandler(nil, POSIXError(.ENOENT))   // the file itself is gone
+        } catch {
+            replyHandler(nil, xattrError(error))
+        }
+    }
+
+    func setXattr(named name: FSFileName, to value: Data?, on item: FSItem, policy: FSVolume.SetXattrPolicy,
+                  replyHandler: @escaping ((any Error)?) -> Void) {
+        guard let it = item as? NTFSItem, let n = name.string else { return replyHandler(POSIXError(.EINVAL)) }
+        do {
+            switch policy {
+            case .delete:
+                try ntfs.removeXattr(record: it.record, sequence: it.sequence, name: n)
+            default:
+                guard let value else { throw POSIXError(.EINVAL) }
+                let p: MacXattr.Policy = policy == .mustCreate ? .create : policy == .mustReplace ? .replace : .any
+                try ntfs.setXattr(record: it.record, sequence: it.sequence, name: n, value: [UInt8](value), policy: p)
+            }
+            replyHandler(nil)
+        } catch {
+            replyHandler(xattrError(error))
+        }
+    }
+
+    func listXattrs(of item: FSItem, replyHandler: @escaping ([FSFileName]?, (any Error)?) -> Void) {
+        guard let it = item as? NTFSItem else { return replyHandler(nil, POSIXError(.EINVAL)) }
+        do {
+            replyHandler(try ntfs.xattrNames(record: it.record, sequence: it.sequence).map { FSFileName(string: $0) }, nil)
+        } catch {
+            replyHandler(nil, xattrError(error, missing: .ENOENT))
         }
     }
 }

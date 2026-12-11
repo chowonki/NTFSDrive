@@ -25,11 +25,20 @@ public struct BootSector {
         sectorsPerCluster = spc <= 0x80 ? Int(spc) : 1 << (256 - Int(spc))
         guard sectorsPerCluster > 0 else { throw NTFSError.corrupt("sectors/cluster") }
         clusterSize = bytesPerSector * sectorsPerCluster
+        // NTFS clusters are at most 2 MB.
+        guard clusterSize <= 2 << 20 else { throw NTFSError.corrupt("cluster size \(clusterSize)") }
         totalSectors = b.u64(0x28)
         mftLCN = b.u64(0x30)
         mftMirrLCN = b.u64(0x38)
+        // Keep every byte offset on the volume within Int64, so cluster arithmetic can't overflow.
+        guard totalSectors > 0, totalSectors <= UInt64(Int64.max) / UInt64(bytesPerSector) else {
+            throw NTFSError.corrupt("total sectors \(totalSectors)")
+        }
+        let clusters = totalSectors * UInt64(bytesPerSector) / UInt64(clusterSize)
+        guard mftLCN < clusters, mftMirrLCN < clusters else { throw NTFSError.corrupt("MFT location") }
         let cs = clusterSize
-        func recordSize(_ v: Int8) -> Int { v > 0 ? Int(v) * cs : 1 << Int(-v) }
+        // Positive: clusters per record; negative: log2 of the size in bytes.
+        func recordSize(_ v: Int8) -> Int { v > 0 ? Int(v) * cs : (-Int(v) < 31 ? 1 << -Int(v) : 0) }
         mftRecordSize = recordSize(b.i8(0x40))
         indexBlockSize = recordSize(b.i8(0x44))
         serial = b.u64(0x48)
@@ -44,6 +53,7 @@ public struct BootSector {
 enum Fixup {
     /// Verifies and removes the update sequence from a record read from disk ("FILE" / "INDX").
     static func apply(_ b: inout [UInt8], sectorSize: Int = 512) throws {
+        guard b.count >= 8 else { throw NTFSError.corrupt("update sequence") }
         let usaOfs = Int(b.u16(4)), usaCount = Int(b.u16(6))
         guard usaCount >= 1, usaOfs + usaCount * 2 <= b.count, (usaCount - 1) * sectorSize <= b.count else {
             throw NTFSError.corrupt("update sequence")
@@ -114,6 +124,10 @@ struct AttrRecord {
     var dataSize: UInt64 = 0
     var initializedSize: UInt64 = 0
     var runs: [Run] = []
+    /// Non-resident: where the mapping pairs and the name start in the attribute record (a
+    /// compressed or sparse attribute's header is 0x48 bytes, with its compressed size at 0x40).
+    var mappingPairsOffset: Int = 0
+    var nameOffset: Int = 0
     var record: UInt64 = 0          // MFT record holding it
     var offset: Int = 0              // byte offset inside that record
     var length: Int = 0              // length of the attribute record
@@ -137,6 +151,12 @@ public struct Attribute {
     public var runs: [Run]
     /// Where the fragments live (record, offset) — the writer updates them in place.
     var fragments: [AttrRecord]
+    /// The base record of the file the attribute belongs to (fragments may live in its
+    /// extension records).
+    var owner: UInt64 = 0
+    /// Set when the stored bytes are not the file's contents (e.g. the unnamed $DATA of a WOF,
+    /// dedup or cloud placeholder): reading fails with EIO instead of returning them.
+    public var unavailableReason: String? = nil
 
     public var isCompressed: Bool { flags & 0x0001 != 0 }
     public var isEncrypted: Bool { flags & 0x4000 != 0 }
@@ -169,11 +189,15 @@ enum Runlist {
                 for i in 0..<ofsBytes { delta |= Int64(b[p + i]) << (8 * Int64(i)) }
                 if b[p + ofsBytes - 1] & 0x80 != 0, ofsBytes < 8 { delta -= Int64(1) << (8 * Int64(ofsBytes)) } // sign-extend
                 p += ofsBytes
-                lcn += delta
-                guard lcn >= 0 else { throw NTFSError.corrupt("negative LCN") }
+                let (next, overflow) = lcn.addingReportingOverflow(delta)
+                guard !overflow, next >= 0 else { throw NTFSError.corrupt("LCN out of range") }
+                lcn = next
+                guard !lcn.addingReportingOverflow(len).overflow else { throw NTFSError.corrupt("run past the volume") }
                 runs.append(Run(vcn: vcn, length: len, lcn: lcn))
             }
-            vcn += len
+            let (nextVCN, overflow) = vcn.addingReportingOverflow(len)
+            guard !overflow else { throw NTFSError.corrupt("VCN out of range") }
+            vcn = nextVCN
         }
         return runs
     }
@@ -227,6 +251,9 @@ struct MFTRecord {
     var bytesInUse: Int { Int(bytes.u32(0x18)) }
     var bytesAllocated: Int { Int(bytes.u32(0x1C)) }
     var baseRecord: UInt64 { bytes.u64(0x20) & 0x0000_FFFF_FFFF_FFFF }
+    /// An extension record has a base reference. Compare the whole reference: $MFT's own
+    /// extension records point at record 0 (with its sequence number 1).
+    var isExtension: Bool { bytes.u64(0x20) != 0 }
     var nextInstance: UInt16 { bytes.u16(0x28) }
 
     func attributes() throws -> [AttrRecord] {
@@ -256,8 +283,11 @@ struct MFTRecord {
                 a.dataSize = bytes.u64(p + 0x30)
                 a.initializedSize = bytes.u64(p + 0x38)
                 guard mpOfs < len else { throw NTFSError.corrupt("mapping pairs offset") }
+                a.mappingPairsOffset = mpOfs
+                a.nameOffset = nameOfs
                 a.runs = try Runlist.decode(bytes, from: p + mpOfs, to: p + len, startVCN: a.lowestVCN)
             } else {
+                guard len >= 0x18 else { throw NTFSError.corrupt("resident header") }
                 let vLen = Int(bytes.u32(p + 0x10)), vOfs = Int(bytes.u16(p + 0x14))
                 guard vOfs + vLen <= len else { throw NTFSError.corrupt("resident value") }
                 a.value = Array(bytes[(p + vOfs)..<(p + vOfs + vLen)])

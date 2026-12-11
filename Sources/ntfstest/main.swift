@@ -1,0 +1,93 @@
+import Foundation
+import NTFSCore
+
+// ntfstest [scenario ...]: regression scenarios for NTFSCore. Each scenario formats a small sparse
+// image file, exercises the engine, and then runs the read-only checker on the image. Prints
+// PASS/FAIL per scenario and exits non-zero if any failed.
+//   NTFSTEST_DIR         work folder for the images (default: $TMPDIR)
+//   NTFSTEST_SKIP_NEWFS  set to skip the newfs_ntfsdrive scenario (it uses hdiutil images)
+
+struct TestFailure: Error, CustomStringConvertible { let description: String }
+
+func expect(_ condition: Bool, _ message: @autoclosure () -> String) throws {
+    if !condition { throw TestFailure(description: message()) }
+}
+
+let workDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["NTFSTEST_DIR"] ?? NSTemporaryDirectory())
+    .appendingPathComponent("ntfstest-\(getpid())")
+let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+
+/// A sparse image file of `size` bytes, formatted with `options`.
+func makeImage(_ name: String, size: Int64 = 256 << 20, options: NTFSFormatter.Options = .init()) throws -> String {
+    let path = workDir.appendingPathComponent(name + ".img").path
+    FileManager.default.createFile(atPath: path, contents: nil)
+    guard truncate(path, size) == 0 else { throw TestFailure(description: "truncate \(path) failed") }
+    let device = try FileDevice(path: path, writable: true)
+    try NTFSFormatter.format(device, options: options)
+    try device.flush()
+    return path
+}
+
+/// Runs the read-only checker on an image; fails the scenario on any problem.
+func checkImage(_ path: String) throws {
+    let volume = try NTFSVolume(device: try FileDevice(path: path, writable: false))
+    let problems = try volume.check()
+    try expect(problems.isEmpty, "check: " + problems.prefix(10).joined(separator: "; "))
+}
+
+struct Scenario {
+    let name: String
+    /// Returns the images to check afterwards.
+    let run: () throws -> [String]
+}
+
+var scenarios: [Scenario] = [
+    Scenario(name: "format_empty_volume") {
+        let path = try makeImage("format_empty", options: .init(label: "Test"))
+        let volume = try NTFSVolume(device: try FileDevice(path: path, writable: false))
+        try expect(volume.volumeName == "Test", "label is \(volume.volumeName)")
+        return [path]
+    },
+    // newfs_ntfsdrive refusal cases and label handling (tools/newfs_test.sh, on hdiutil images).
+    Scenario(name: "newfs_ntfsdrive") {
+        if ProcessInfo.processInfo.environment["NTFSTEST_SKIP_NEWFS"] != nil { print("  (skipped)"); return [] }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = [repoRoot.appendingPathComponent("tools/newfs_test.sh").path]
+        var env = ProcessInfo.processInfo.environment
+        env["NEWFS_TEST_DIR"] = workDir.path
+        p.environment = env
+        try p.run()
+        p.waitUntilExit()
+        try expect(p.terminationStatus == 0, "tools/newfs_test.sh failed")
+        return []
+    },
+]
+
+scenarios += hostScenarios   // HostScenarios.swift: host app and package scripts
+scenarios += robustnessScenarios   // Robustness.swift: corrupt structures, reparse points, times
+scenarios += allocationScenarios   // Allocation.swift: MFT zone, index growth, failure cleanup
+scenarios += attributeListScenarios   // AttrList.swift: fragmented files, directories and $MFT
+scenarios += namesScenarios   // Names.swift: normalization, long names and $Secure, Windows-safe names
+scenarios += macSupportScenarios   // MacSupport.swift: links, extended attributes, cookies, flags, label
+scenarios += fixesScenarios   // Fixes.swift: second review round (sparse moves, surrogates, $Secure blocks, damage)
+scenarios += baseRoomScenarios   // BaseRoom.swift: a full base record makes room instead of ENOSPC/ENAMETOOLONG
+scenarios += atomicityScenarios   // Atomicity.swift: index changes on a full volume, attribute order and instances, stale reads
+if let code = robustnessChildMain() { exit(code) }   // a crash-isolated child operation
+
+setvbuf(stdout, nil, _IOLBF, 0)   // keep order with the output of child processes
+let selected = Set(CommandLine.arguments.dropFirst())
+try? FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+var failed = 0
+for scenario in scenarios where selected.isEmpty || selected.contains(scenario.name) {
+    do {
+        for image in try scenario.run() { try checkImage(image) }
+        print("PASS \(scenario.name)")
+    } catch {
+        failed += 1
+        print("FAIL \(scenario.name): \(error)")
+    }
+}
+try? FileManager.default.removeItem(at: workDir)
+print(failed == 0 ? "all scenarios passed" : "\(failed) scenario(s) failed")
+exit(failed == 0 ? 0 : 1)

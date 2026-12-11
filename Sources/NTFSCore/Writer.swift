@@ -24,14 +24,14 @@ extension NTFSVolume {
     /// restart pages; the one with the newer current LSN is authoritative.
     private func logFileProblem() -> String? {
         guard let f = try? file(MFTRef.logFile), let d = f.data,
-              let first = try? read(d, offset: 0, count: 4096) else { return "cannot read $LogFile" }
+              let first = try? read(d, offset: 0, count: 4096), first.count >= 0x14 else { return "cannot read $LogFile" }
         if first.allSatisfy({ $0 == 0xFF }) { return nil }   // already reset (empty log)
         // System page size lives in the restart page header (0x10); default 4 KB.
         var pageSize = Int(first.u32(0x10))
         if pageSize < 512 || pageSize > 65536 || pageSize & (pageSize - 1) != 0 { pageSize = 4096 }
         var pages: [[UInt8]] = []
         for i in 0..<2 {
-            guard let raw = try? read(d, offset: UInt64(i * pageSize), count: pageSize) else { continue }
+            guard let raw = try? read(d, offset: UInt64(i * pageSize), count: pageSize), raw.count == pageSize else { continue }
             let magic = String(decoding: raw[0..<4], as: UTF8.self)
             if magic == "CHKD" { return "chkdsk left the Windows journal unfinished (open the disk in Windows first)" }
             if magic != "RSTR" { continue }
@@ -41,6 +41,7 @@ extension NTFSVolume {
         }
         guard !pages.isEmpty else { return "unknown or damaged $LogFile" }
         func restartArea(_ p: [UInt8]) -> (lsn: UInt64, inUse: UInt16, flags: UInt16)? {
+            guard p.count >= 0x1A else { return nil }
             let ra = Int(p.u16(0x18))
             guard ra + 0x10 <= p.count else { return nil }
             return (p.u64(ra), p.u16(ra + 0x0C), p.u16(ra + 0x0E))
@@ -109,6 +110,41 @@ extension NTFSVolume {
         volumeFlags = flags
     }
 
+    // MARK: - Undo
+
+    /// Runs `body` as one change: when it throws, everything it wrote (records, index blocks,
+    /// bitmaps, new clusters' metadata) is put back as it was before, so a multi-step change that
+    /// fails halfway (typically for lack of space) leaves the volume exactly as it found it.
+    /// Nested calls undo only their own part.
+    func undoable<T>(_ body: () throws -> T) throws -> T {
+        lock.lock(); defer { lock.unlock() }
+        dev.beginUndo()
+        do {
+            let r = try body()
+            dev.commitUndo()
+            return r
+        } catch {
+            dev.rollbackUndo()
+            try reloadAfterUndo()
+            throw error
+        }
+    }
+
+    /// Drops what the volume keeps in memory about the metadata an undo just put back.
+    private func reloadAfterUndo() throws {
+        clearRecordCache()
+        bitmapCache = nil
+        mirrorCountStore = nil
+        // $MFT may have grown (or moved runs to an extension record) and been put back.
+        var mftBytes = try dev.read(at: boot.mftLCN * UInt64(clusterSize), count: recordSize)
+        try Fixup.apply(&mftBytes)
+        let rec0 = MFTRecord(number: 0, bytes: mftBytes)
+        let frags = try rec0.attributes().filter { $0.type == AttrType.data.rawValue && $0.name.isEmpty }
+        guard !frags.isEmpty, frags.allSatisfy(\.nonResident) else { throw NTFSError.corrupt("$MFT has no data") }
+        mftData = Self.merge(frags)
+        if let d = try file(0).data { mftData = d }
+    }
+
     // MARK: - Records
 
     var mftMirrorCount: Int {
@@ -159,54 +195,94 @@ extension NTFSVolume {
         return d
     }
 
-    private func isClusterUsed(_ bm: [UInt8], _ c: Int) -> Bool { bm[c >> 3] & (1 << (c & 7)) != 0 }
+    /// The MFT zone: clusters kept free for $MFT to grow into, as Windows keeps one. It starts
+    /// where $MFT's last run ends and reaches 1/8 of the volume past $MFT's start (the formatter
+    /// leaves exactly that free), and at least one more growth step past $MFT's end, so the zone
+    /// moves on once $MFT has filled it. It is derived from the current $MFT layout, so volumes
+    /// formatted by Windows get the same treatment.
+    func mftZone() -> Range<Int> {
+        let total = Int(boot.totalClusters)
+        guard let d = mftData, let first = d.runs.first(where: { $0.lcn != nil })?.lcn,
+              let last = d.runs.last(where: { $0.lcn != nil }), let lastLCN = last.lcn else { return 0..<0 }
+        let end = Int(lastLCN + last.length)
+        let records = Int(d.dataSize) / recordSize
+        let stepClusters = (mftGrowthRecords(records) * recordSize + clusterSize - 1) / clusterSize
+        let zoneEnd = min(total, max(Int(first) + total / 8, end + stepClusters))
+        return end < zoneEnd ? end..<zoneEnd : 0..<0
+    }
+
+    /// How many records $MFT grows by at a time: 1/8 of its size, at least 1 MB worth and 64.
+    func mftGrowthRecords(_ current: Int) -> Int {
+        max(64, current / 8, (1 << 20) / max(recordSize, 1))
+    }
 
     /// Allocates `count` clusters, preferring one contiguous range after `hint`.
-    func allocateClusters(_ count: Int, hint: Int64? = nil) throws -> [Run] {
+    /// Ordinary allocations stay out of the MFT zone while there is room elsewhere; `forMFT`
+    /// (growth of $MFT itself) may use it.
+    func allocateClusters(_ count: Int, hint: Int64? = nil, forMFT: Bool = false) throws -> [Run] {
         guard count > 0 else { return [] }
-        var bm = try bitmap()
+        let original = try bitmap()
         let total = Int(boot.totalClusters)
-        let start = Int(hint ?? allocHint) % max(total, 1)
-        // 1) First contiguous range big enough, scanning from the hint and wrapping.
-        func findContiguous(from: Int, to: Int) -> Int? {
-            var c = from
-            while c + count <= to {
-                if bm[c >> 3] == 0xFF { c = (c | 7) + 1; continue }
-                if isClusterUsed(bm, c) { c += 1; continue }
-                var n = 1
-                while n < count, !isClusterUsed(bm, c + n) { n += 1 }
-                if n == count { return c }
-                c += n + 1
-            }
-            return nil
-        }
-        var runs: [Run] = []
-        if let c = findContiguous(from: start, to: total) ?? findContiguous(from: 0, to: min(total, start + count)) {
-            runs = [Run(vcn: 0, length: Int64(count), lcn: Int64(c))]
-        } else {
-            // 2) Gather free fragments.
-            var need = count
-            var c = start
-            var scanned = 0
-            while need > 0, scanned < total {
-                if !isClusterUsed(bm, c) {
+        guard total > 0 else { throw NTFSError.noSpace }
+        let zone = forMFT ? 0..<0 : mftZone()
+
+        /// Finds `count` clusters outside `avoid`, scanning from `start` and wrapping. Returns the
+        /// runs and the bitmap with them marked, or nil when there are not enough.
+        func search(avoid: Range<Int>) -> ([Run], [UInt8])? {
+            var bm = original
+            var start = Int(hint ?? allocHint) % total
+            if avoid.contains(start) { start = avoid.upperBound % total }
+            func used(_ c: Int) -> Bool { bm[c >> 3] & (1 << (c & 7)) != 0 || avoid.contains(c) }
+            // 1) First contiguous range big enough, scanning from the start and wrapping.
+            func findContiguous(from: Int, to: Int) -> Int? {
+                var c = from
+                while c + count <= to {
+                    if avoid.contains(c) { c = avoid.upperBound; continue }
+                    if bm[c >> 3] == 0xFF { c = (c | 7) + 1; continue }
+                    if used(c) { c += 1; continue }
                     var n = 1
-                    while n < need, c + n < total, !isClusterUsed(bm, c + n) { n += 1 }
-                    runs.append(Run(vcn: 0, length: Int64(n), lcn: Int64(c)))
-                    // Mark now so a wrapped scan can't hand out the same clusters twice.
-                    for k in c..<(c + n) { bm[k >> 3] |= 1 << (k & 7) }
-                    need -= n
-                    c += n; scanned += n
-                } else { c += 1; scanned += 1 }
-                if c >= total { c = 0 }
+                    while n < count, !used(c + n) { n += 1 }
+                    if n == count { return c }
+                    c += n + 1
+                }
+                return nil
             }
-            guard need == 0 else { throw NTFSError.noSpace }
+            var runs: [Run] = []
+            if let c = findContiguous(from: start, to: total) ?? findContiguous(from: 0, to: min(total, start + count)) {
+                runs = [Run(vcn: 0, length: Int64(count), lcn: Int64(c))]
+            } else {
+                // 2) Gather free fragments.
+                var need = count
+                var c = start
+                var scanned = 0
+                while need > 0, scanned < total {
+                    if avoid.contains(c) {
+                        let skip = avoid.upperBound - c
+                        scanned += skip; c = avoid.upperBound
+                    } else if !used(c) {
+                        var n = 1
+                        while n < need, c + n < total, !used(c + n) { n += 1 }
+                        runs.append(Run(vcn: 0, length: Int64(n), lcn: Int64(c)))
+                        // Mark now so a wrapped scan can't hand out the same clusters twice.
+                        for k in c..<(c + n) { bm[k >> 3] |= 1 << (k & 7) }
+                        need -= n
+                        c += n; scanned += n
+                    } else { c += 1; scanned += 1 }
+                    if c >= total { c = 0 }
+                }
+                guard need == 0 else { return nil }
+            }
+            for r in runs {
+                for c in Int(r.lcn!)..<Int(r.lcn! + r.length) { bm[c >> 3] |= 1 << (c & 7) }
+            }
+            return (runs, bm)
         }
-        for r in runs {
-            for c in Int(r.lcn!)..<Int(r.lcn! + r.length) { bm[c >> 3] |= 1 << (c & 7) }
+
+        guard let (runs, bm) = search(avoid: zone) ?? (zone.isEmpty ? nil : search(avoid: 0..<0)) else {
+            throw NTFSError.noSpace
         }
         try storeBitmap(bm, changed: runs)
-        if let last = runs.last { allocHint = last.lcn! + last.length }
+        if !forMFT, let last = runs.last { allocHint = last.lcn! + last.length }
         return runs
     }
 
@@ -243,12 +319,30 @@ extension NTFSVolume {
     }
 
     /// Reserves a free MFT record and returns its number and the sequence number to use.
-    func allocateRecord() throws -> (UInt64, UInt16) {
+    /// `mftExtensionBelow` asks for an extension record of $MFT itself: one of the records
+    /// reserved for that (16…23) or else a free record below that number, never growing $MFT
+    /// (which is what is being stored), so it can be read through $MFT's first runs.
+    func allocateRecord(mftExtensionBelow: Int? = nil) throws -> (UInt64, UInt16) {
         var bmAttr = try mftBitmapAttr()
+        // 2^32 records at most: a bigger $MFT bitmap is damage (and must not be read whole).
+        guard bmAttr.size <= 1 << 29 else { throw NTFSError.corrupt("$MFT bitmap size") }
         var bits = try read(bmAttr, offset: 0, count: Int(bmAttr.size))
         let recordsInMFT = Int(mftData.dataSize) / recordSize
         var n = Int(MFTRef.firstUser)
-        while n < bits.count * 8, bits[n >> 3] & (1 << (n & 7)) != 0 { n += 1 }
+        if let limit = mftExtensionBelow {
+            let end = min(limit, recordsInMFT, bits.count * 8)
+            func free(_ k: Int) -> Bool {
+                guard bits[k >> 3] & (1 << (k & 7)) == 0 else { return false }
+                // A reserved record is only taken when it is not in use (Windows may use them).
+                if let r = try? rawRecord(UInt64(k)), Array(r[0..<4]) == Array("FILE".utf8), r.u16(0x16) & 1 != 0 { return false }
+                return true
+            }
+            guard let k = (Array(16..<24) + Array(Int(MFTRef.firstUser)..<max(Int(MFTRef.firstUser), end)))
+                    .first(where: { $0 < end && free($0) }) else { throw NTFSError.noSpace }
+            n = k
+        } else {
+            while n < bits.count * 8, bits[n >> 3] & (1 << (n & 7)) != 0 { n += 1 }
+        }
         if n >= recordsInMFT {
             try extendMFT(minRecords: n + 1)
             bmAttr = try mftBitmapAttr()
@@ -299,17 +393,48 @@ extension NTFSVolume {
     }
 
     /// Grows $MFT's data by whole clusters so that it holds at least `minRecords` records.
+    /// It grows in big steps (see `mftGrowthRecords`) into the MFT zone, so it stays in few runs
+    /// (its runlist has to fit in record 0), and $MFT:$BITMAP grows with it.
     private func extendMFT(minRecords: Int) throws {
         let f = try file(MFTRef.mft)
         guard var d = f.data else { throw NTFSError.corrupt("$MFT data") }
-        // Grow by at least 64 records at a time.
-        let wantBytes = UInt64(max(minRecords, Int(d.dataSize) / recordSize + 64)) * UInt64(recordSize)
-        try resizeNonResident(f, &d, newSize: wantBytes, zeroNew: true)
+        let current = Int(d.dataSize) / recordSize
+        /// Record count rounded up to whole clusters.
+        func rounded(_ records: Int) -> Int {
+            let bytes = (records * recordSize + clusterSize - 1) / clusterSize * clusterSize
+            return max(records, bytes / recordSize)
+        }
+        let step = rounded(max(minRecords, current + mftGrowthRecords(current)))
+        let least = rounded(max(minRecords, current + 1))
+        var wanted = step
+        do {
+            try resizeNonResident(f, &d, newSize: UInt64(wanted) * UInt64(recordSize), zeroNew: true)
+        } catch NTFSError.noSpace where step > least {
+            // Nearly full volume: take what is needed now.
+            wanted = least
+            try resizeNonResident(f, &d, newSize: UInt64(wanted) * UInt64(recordSize), zeroNew: true)
+        }
         mftData = d
-        // Format the new records as free FILE records.
-        let firstNew = Int(f.data!.dataSize) / recordSize
-        for n in firstNew..<Int(wantBytes / UInt64(recordSize)) {
-            try writeRecord(MFTRecord(number: UInt64(n), bytes: emptyRecord(UInt64(n), sequence: 1, inUse: false)))
+        // Format the new records as free FILE records, in batches (they were never cached).
+        let perBatch = max(1, (1 << 20) / recordSize)
+        var n = current
+        while n < wanted {
+            let upTo = min(wanted, n + perBatch)
+            var batch: [UInt8] = []
+            batch.reserveCapacity((upTo - n) * recordSize)
+            for k in n..<upTo {
+                var r = emptyRecord(UInt64(k), sequence: 1, inUse: false)
+                Fixup.protect(&r)
+                batch += r
+            }
+            try writeNonResident(d, offset: UInt64(n) * UInt64(recordSize), bytes: batch)
+            for k in n..<upTo { invalidateRecord(UInt64(k)) }
+            n = upTo
+        }
+        // $MFT:$BITMAP must cover every record of $MFT.
+        let bitmapBytes = align8((wanted + 7) / 8)
+        if let bm = try file(MFTRef.mft).attribute(.bitmap), bm.size < UInt64(bitmapBytes) {
+            try growMFTBitmap(toBytes: bitmapBytes)
         }
     }
 
@@ -317,9 +442,12 @@ extension NTFSVolume {
         let f = try file(MFTRef.mft)
         guard let a = f.attribute(.bitmap) else { throw NTFSError.corrupt("$MFT bitmap") }
         let newSize = UInt64(align8(toBytes))
+        guard newSize > a.size else { return }
         if a.nonResident {
             var aa = a
-            try resizeNonResident(f, &aa, newSize: newSize, zeroNew: true)
+            // Allocate ahead (doubling), so the bitmap stays in few runs as $MFT grows.
+            let ahead = newSize > a.allocatedSize ? max(newSize, a.allocatedSize * 2) : a.allocatedSize
+            try resizeNonResident(f, &aa, newSize: newSize, zeroNew: true, allocation: ahead)
         } else {
             let frag = a.fragments[0]
             var ed = RecordEditor(try readRecord(frag.record))
@@ -353,24 +481,28 @@ extension NTFSVolume {
 
     // MARK: - Non-resident sizing
 
-    /// Changes the size of a single-fragment non-resident attribute, allocating or freeing clusters.
+    /// Changes the size of a non-resident attribute, allocating or freeing clusters (its runlist
+    /// may continue in extension records, see `storeNonResident`).
     /// With `zeroNew`, newly allocated clusters are zero-filled (needed for metadata like bitmaps);
     /// otherwise the initialized size protects the new space.
+    /// `allocation` (≥ `newSize`) asks for that many bytes of clusters instead of just enough
+    /// for `newSize` (room to grow without new runs).
     func resizeNonResident(_ f: NTFSFile, _ a: inout Attribute, newSize: UInt64, zeroNew: Bool,
-                           keepInitialized: Bool = false) throws {
-        guard a.fragments.count == 1 else { throw NTFSError.unsupported("attribute spans several MFT records") }
+                           keepInitialized: Bool = false, allocation: UInt64? = nil) throws {
         guard !a.isCompressed, !a.isEncrypted else { throw NTFSError.unsupported("compressed or encrypted file") }
         guard !a.isSparse else { throw NTFSError.unsupported("sparse file") }
         let before = a
         let cs = UInt64(clusterSize)
         let haveClusters = Int64(a.allocatedSize / cs)
-        let needClusters = Int64((newSize + cs - 1) / cs)
+        let needClusters = Int64((max(newSize, allocation ?? 0) + cs - 1) / cs)
+        // $MFT's own data grows into the MFT zone.
+        let isMFTData = f.record == MFTRef.mft && a.type == AttrType.data.rawValue && a.name.isEmpty
         var runs = a.runs
         var added: [Run] = []
         var toFree: [Run] = []
         if needClusters > haveClusters {
             let hint = runs.last(where: { $0.lcn != nil }).map { $0.lcn! + $0.length }
-            var newRuns = try allocateClusters(Int(needClusters - haveClusters), hint: hint)
+            var newRuns = try allocateClusters(Int(needClusters - haveClusters), hint: hint, forMFT: isMFTData)
             added = newRuns
             var vcn = haveClusters
             for i in newRuns.indices { newRuns[i].vcn = vcn; vcn += newRuns[i].length }
@@ -378,7 +510,7 @@ extension NTFSVolume {
                 do {
                     for r in newRuns {
                         let zeros = [UInt8](repeating: 0, count: Int(r.length) * clusterSize)
-                        try dev.write(at: UInt64(r.lcn!) * cs, bytes: zeros)
+                        try dev.write(at: UInt64(r.lcn!) * cs, bytes: zeros, undo: false)
                     }
                 } catch {
                     try? freeClusters(added)
@@ -409,11 +541,24 @@ extension NTFSVolume {
             a.allocatedSize = UInt64(needClusters) * cs
         }
         a.runs = runs
+        // Metadata growing inside clusters it already had: the bytes past the old initialized
+        // size may hold anything, so zero them before they become part of the value.
+        if zeroNew, newSize > before.initializedSize, before.allocatedSize > before.initializedSize {
+            let to = min(newSize, before.allocatedSize)
+            do {
+                try writeNonResident(before, offset: before.initializedSize,
+                                     bytes: [UInt8](repeating: 0, count: Int(to - before.initializedSize)))
+            } catch {
+                try? freeClusters(added)
+                a = before
+                throw error
+            }
+        }
         a.dataSize = newSize
         if zeroNew { a.initializedSize = newSize }
         else if !keepInitialized { a.initializedSize = min(a.initializedSize, newSize) }
         do {
-            try storeNonResidentHeader(a)
+            a = try storeNonResidentHeader(a)
         } catch {
             // The header didn't fit: give back what was allocated and leave the attribute as it was.
             try? freeClusters(added)
@@ -425,26 +570,12 @@ extension NTFSVolume {
         try? freeClusters(toFree)
     }
 
-    /// Rewrites the attribute record of a single-fragment non-resident attribute from `a`.
-    func storeNonResidentHeader(_ a: Attribute) throws {
-        let frag = a.fragments[0]
-        var ed = RecordEditor(try readRecord(frag.record))
-        guard let p = ed.find(a.type, name: a.name) else { throw NTFSError.corrupt("attribute vanished") }
-        let oldLen = Int(ed.b.u32(p + 4))
-        let highest = Int64(a.allocatedSize / UInt64(clusterSize)) - 1
-        let bytes = AttrEncode.nonResident(type: a.type, name: a.name, runs: a.runs, lowestVCN: 0,
-                                           highestVCN: highest, allocatedSize: a.allocatedSize,
-                                           dataSize: a.dataSize, initializedSize: a.initializedSize,
-                                           instance: ed.b.u16(p + 14), flags: a.flags)
-        do {
-            try ed.replace(at: p, oldLength: oldLen, with: bytes)
-        } catch NTFSError.noSpace {
-            throw NTFSError.unsupported("file too fragmented for its MFT record")
-        }
-        try writeRecord(ed.record)
-        if frag.record == MFTRef.mft && a.type == AttrType.data.rawValue && a.name.isEmpty {
-            mftData = try file(MFTRef.mft).data
-        }
+    /// Rewrites the attribute records of a non-resident attribute from `a` (runlist and sizes),
+    /// splitting it over extension records when it no longer fits (see `storeNonResident`).
+    /// Returns the attribute as stored. A runlist that can't be stored at all (no MFT record
+    /// left for it) is "no space".
+    @discardableResult
+    func storeNonResidentHeader(_ a: Attribute) throws -> Attribute {
+        try storeNonResident(a)
     }
 }
-

@@ -1,32 +1,48 @@
 #!/bin/sh
 # NTFS Drive 설치 패키지: 앱을 바꾸면 macOS가 파일 시스템 확장을 다시 띄우고, 그때 연결돼
 # 있던 NTFS Drive 볼륨은 깨진 상태로 남는다. 설치 전에 앱을 끝내고 볼륨을 연결 해제한다.
+# 해제한 볼륨은 postinstall이 새 확장으로 다시 연결하도록 STATE에 적어 둔다.
 [ "${3:-/}" -ef / ] || exit 0
+STATE=/var/run/ntfsdrive-remount
 tell() {  # 로그인한 사용자에게 알림 (설치 프로그램은 실패 이유를 보여 주지 않음)
   uid=$(/usr/bin/stat -f %u /dev/console)
   [ "$uid" -gt 0 ] 2>/dev/null && /bin/launchctl asuser "$uid" /usr/bin/osascript \
     -e "display alert \"NTFS Drive 설치\" message \"$1\"" >/dev/null 2>&1 || true
 }
-done_devs=""
+# FSKit 확장은 사용자별로 켜지므로 로그인한 사용자로 연결한다.
+mount_as_user() {
+  cu=$(/usr/bin/stat -f %Su /dev/console); cuid=$(/usr/bin/stat -f %u /dev/console)
+  if [ "$cuid" -gt 0 ] 2>/dev/null && [ "$cu" != root ]; then
+    /bin/launchctl asuser "$cuid" /usr/bin/sudo -u "$cu" /usr/sbin/diskutil mount "$1" >/dev/null 2>&1
+  else
+    /usr/sbin/diskutil mount "$1" >/dev/null 2>&1
+  fi
+}
+# 지난 설치가 남긴 목록은 버린다 (이번에 해제한 볼륨만 다시 연결).
+/bin/rm -f "$STATE"
+done_ids=""
 for dev in $(/sbin/mount | /usr/bin/awk '/fskit/ { print $1 }'); do
-  bundle=$(/usr/sbin/diskutil info "$dev" 2>/dev/null | /usr/bin/awk -F': *' '/Type \(Bundle\)/ { print $2 }')
+  info=$(/usr/sbin/diskutil info "$dev" 2>/dev/null)
+  bundle=$(printf '%s\n' "$info" | /usr/bin/awk -F': *' '/Type \(Bundle\)/ { print $2 }')
   [ "$bundle" = ntfsdrive ] || continue
+  # 장치 이름(diskN)은 디스크를 다시 꽂으면 바뀌므로 볼륨 UUID로 기억한다. UUID가 없거나
+  # 이미 적은 UUID와 같으면(복제한 디스크) 장치 이름을 /dev/ 없이 적는다 (설치하는 동안
+  # 디스크는 그대로 연결돼 있다).
+  id=$(printf '%s\n' "$info" | /usr/bin/awk -F': *' '/Volume UUID/ { print $2; exit }')
+  [ -n "$id" ] || id=${dev#/dev/}
+  case " $done_ids " in *" $id "*) id=${dev#/dev/} ;; esac
   if ! /usr/sbin/diskutil unmount "$dev" >/dev/null 2>&1 || /sbin/mount | /usr/bin/grep -q "^$dev on "; then
     echo "NTFS Drive 설치: $dev 디스크를 연결 해제하지 못했습니다."
     # 설치하지 않으니 해제했던 디스크는 다시 연결한다.
-    # FSKit 확장은 사용자별로 켜지므로 로그인한 사용자로 연결한다.
-    cu=$(/usr/bin/stat -f %Su /dev/console); cuid=$(/usr/bin/stat -f %u /dev/console)
-    for d in $done_devs; do
-      if [ "$cuid" -gt 0 ] 2>/dev/null && [ "$cu" != root ]; then
-        /bin/launchctl asuser "$cuid" /usr/bin/sudo -u "$cu" /usr/sbin/diskutil mount "$d" >/dev/null 2>&1 || true
-      else
-        /usr/sbin/diskutil mount "$d" >/dev/null 2>&1 || true
-      fi
-    done
+    for d in $done_ids; do mount_as_user "$d" || true; done
     tell "NTFS 디스크($dev)를 쓰는 앱이 있어 설치하지 않았습니다. 그 디스크의 파일을 연 앱을 닫거나 디스크를 꺼낸 뒤 다시 설치하세요."
     exit 1
   fi
-  done_devs="$done_devs $dev"
+  done_ids="$done_ids $id"
 done
+if [ -n "$done_ids" ]; then
+  # root만 읽고 쓰는 파일 (/var/run은 root 전용이고 재시동하면 비워진다).
+  ( umask 077; for d in $done_ids; do echo "$d"; done > "$STATE" ) || echo "NTFS Drive 설치: 다시 연결할 디스크 목록을 적지 못했습니다."
+fi
 /usr/bin/pkill -x "NTFS Drive" 2>/dev/null || true
 exit 0

@@ -35,13 +35,18 @@ codesign --force --timestamp --options runtime --preserve-metadata=identifier,en
   --sign "$DEVID" "$APP"
 codesign --verify --strict --deep "$APP"
 codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "T998ZQDGUB"' "$FSB"
-./package-release.sh "$APP"
-# 빌드 폴더의 사본이 Launch Services에 남으면 FSKit이 확장을 못 띄움(-10814) → 해제
+# 빌드 폴더의 사본이 Launch Services에 남으면 FSKit이 확장을 못 띄움(-10814) → 해제.
+# 공증 실패 등으로 중간에 끝나도 해제되도록 EXIT에서도 처리.
 LSR=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-for p in build/dd/Build/Intermediates.noindex/ArchiveIntermediates/NTFSDrive/InstallationBuildProductsLocation/Applications/*.app \
-         build/dd/Build/Products/*/*.app build/NTFSDrive.xcarchive/Products/Applications/*.app "$APP"; do
-  [[ -e "$p" ]] && "$LSR" -u "$PWD/$p" 2>/dev/null || true
-done
+unregister_build_copies() {
+  for p in build/dd/Build/Intermediates.noindex/ArchiveIntermediates/NTFSDrive/InstallationBuildProductsLocation/Applications/*.app \
+           build/dd/Build/Products/*/*.app build/NTFSDrive.xcarchive/Products/Applications/*.app "$APP"; do
+    [[ -e "$p" ]] && "$LSR" -u "$PWD/$p" 2>/dev/null || true
+  done
+}
+trap unregister_build_copies EXIT
+./package-release.sh "$APP"
+unregister_build_copies
 
 if [[ "${INSTALL:-0}" == "1" ]]; then
   # Replacing the app re-registers the extension, which kills it under any mounted volume.

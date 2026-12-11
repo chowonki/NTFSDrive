@@ -19,15 +19,39 @@ public enum NTFSFormatter {
         public var clusterSize: Int?
         /// Partition start in sectors (boot sector "hidden sectors"); only matters for booting.
         public var hiddenSectors: UInt32
-        public init(label: String = "", clusterSize: Int? = nil, hiddenSectors: UInt32 = 0) {
+        /// Lays the root's security out as NTFS Drive 1.0.x did (its descriptor inside its own
+        /// record, no security id, nothing for it in $Secure). Only for testing how volumes
+        /// formatted by those versions are handled.
+        public var legacyRootSecurity: Bool
+        public init(label: String = "", clusterSize: Int? = nil, hiddenSectors: UInt32 = 0,
+                    legacyRootSecurity: Bool = false) {
             self.label = label
             self.clusterSize = clusterSize
             self.hiddenSectors = hiddenSectors
+            self.legacyRootSecurity = legacyRootSecurity
         }
     }
 
     public static let minimumSize: UInt64 = 8 << 20
     public static let maxLabelLength = 32
+
+    /// The partition map in a whole disk's first two sectors ("GPT", "MBR"), or nil when there
+    /// is none. Formatting such a disk would wipe every partition on it, so the formatters
+    /// refuse it. GPT: the "EFI PART" header at LBA 1. MBR: the boot signature in a sector that
+    /// is not a volume boot sector (those start with a jump) and holds at least one well-formed
+    /// partition entry.
+    public static func partitionMap(firstSectors b: [UInt8], sectorSize: Int) -> String? {
+        guard sectorSize >= 512, b.count >= 2 * sectorSize else { return nil }
+        if Array(b[sectorSize..<sectorSize + 8]) == Array("EFI PART".utf8) { return "GPT" }
+        guard b[510] == 0x55, b[511] == 0xAA, b[0] != 0xEB, b[0] != 0xE9 else { return nil }
+        for i in 0..<4 {
+            let e = 446 + i * 16
+            let status = b[e], type = b[e + 4]
+            let count = UInt32(b[e + 12]) | UInt32(b[e + 13]) << 8 | UInt32(b[e + 14]) << 16 | UInt32(b[e + 15]) << 24
+            if status == 0x00 || status == 0x80, type != 0, count != 0 { return "MBR" }
+        }
+        return nil
+    }
 
     /// Windows' default cluster size for a volume of `bytes`.
     public static func defaultClusterSize(volumeBytes bytes: UInt64, sectorSize: Int) -> Int {
@@ -81,6 +105,9 @@ public enum NTFSFormatter {
         let logBytes: Int64
         let bitmapBytes: Int          // $Bitmap data size
         let sdsBytes: Int
+        let legacyRoot: Bool
+        /// The $Secure entries and where they start in $SDS.
+        let security: [(id: UInt32, descriptor: [UInt8], offset: Int)]
 
         init(device: BlockDevice, options: Options) throws {
             guard device.isWritable else { throw NTFSError.readOnly("device is read-only") }
@@ -97,7 +124,8 @@ public enum NTFSFormatter {
             rs = max(1024, ss)
             totalClusters = Int64(totalSectors * UInt64(ss) / UInt64(cs))
             guard totalClusters < 1 << 32 else { throw NTFSError.unsupported("too many clusters; use a larger cluster size") }
-            let units = Array(options.label.utf16)
+            // Stored precomposed (NFC), as Windows writes names; the limit counts that form.
+            let units = Array(options.label.precomposedStringWithCanonicalMapping.utf16)
             guard units.count <= NTFSFormatter.maxLabelLength else { throw NTFSError.unsupported("label longer than 32 characters") }
             label = units
             hiddenSectors = options.hiddenSectors
@@ -127,7 +155,11 @@ public enum NTFSFormatter {
             let tc = totalClusters
             let bmb = Int((tc + 63) / 64 * 8)
             bitmapBytes = bmb
-            let sdsb = 0x40000 + 0x80 + 124
+            legacyRoot = options.legacyRootSecurity
+            security = NTFSFormatter.securityLayout(legacyRoot: legacyRoot)
+            // $SDS ends with the mirror copy of the last entry (1.0.x wrote a fixed size).
+            let last = security[security.count - 1]
+            let sdsb = legacyRoot ? 0x40000 + 0x80 + 124 : 0x40000 + last.offset + 20 + last.descriptor.count
             sdsBytes = sdsb
 
             // System files go right after the MFT zone (1/8 of the volume), like mkntfs.
@@ -269,25 +301,24 @@ public enum NTFSFormatter {
 
         // MARK: $Secure
 
-        /// $SDS: the two descriptors system files refer to, written twice (each 256 KiB block
-        /// has a mirror copy in the next one).
+        /// $SDS: the descriptors system files and the root refer to, written twice (each
+        /// 256 KiB block has a mirror copy in the next one).
         private func securityStream() -> [UInt8] {
             var s = [UInt8].zeros(sdsBytes)
-            for (i, e) in NTFSFormatter.securityEntries.enumerated() {
-                let h = sdsHeader(i)
-                let entry = h + e.descriptor
-                s.replaceSubrange(i * 0x80..<i * 0x80 + entry.count, with: entry)
-                s.replaceSubrange(0x40000 + i * 0x80..<0x40000 + i * 0x80 + entry.count, with: entry)
+            for (i, e) in security.enumerated() {
+                let entry = sdsHeader(i) + e.descriptor
+                s.replaceSubrange(e.offset..<e.offset + entry.count, with: entry)
+                s.replaceSubrange(0x40000 + e.offset..<0x40000 + e.offset + entry.count, with: entry)
             }
             return s
         }
 
         private func sdsHeader(_ i: Int) -> [UInt8] {
-            let e = NTFSFormatter.securityEntries[i]
+            let e = security[i]
             var h = [UInt8].zeros(20)
             h.put32(0, NTFSFormatter.securityHash(e.descriptor))
             h.put32(4, e.id)
-            h.put64(8, UInt64(i * 0x80))
+            h.put64(8, UInt64(e.offset))
             h.put32(16, UInt32(20 + e.descriptor.count))
             return h
         }
@@ -409,10 +440,13 @@ public enum NTFSFormatter {
                 let size = Int64(NTFSFormatter.attrDef.count)
                 dataFile("$AttrDef", lcn: attrDefLCN, clusters: clusterCount(Int(size)), size: size, sd: true)
             case 5:
+                // The root refers to its descriptor in $Secure, like on a Windows volume; new
+                // files and folders share that id instead of carrying a copy.
                 flags = 3
-                res(.standardInformation, standardInformation(sys | FileAttr.archive))
+                res(.standardInformation, standardInformation(sys | FileAttr.archive,
+                                                              securityID: legacyRoot ? nil : NTFSFormatter.rootSecurityID))
                 res(.fileName, fileName(".", attrs: sys | FileAttr.directory), indexed: true)
-                res(.securityDescriptor, NTFSFormatter.rootDescriptor)
+                if legacyRoot { res(.securityDescriptor, NTFSFormatter.rootDescriptor) }
                 res(.indexRoot, indexRoot(type: AttrType.fileName.rawValue, collation: 1, entries: []), name: "$I30")
             case 6:
                 dataFile("$Bitmap", lcn: bitmapLCN, clusters: clusterCount(bitmapBytes), size: Int64(bitmapBytes))
@@ -431,8 +465,8 @@ public enum NTFSFormatter {
                 add(nonResident(.data, name: "$SDS", lcn: sdsLCN, clusters: clusterCount(sdsBytes),
                                 size: Int64(sdsBytes), instance: id))
                 // $SDH is ordered by (hash, id).
-                let byHash = NTFSFormatter.securityEntries.indices.sorted {
-                    let a = NTFSFormatter.securityEntries[$0], b = NTFSFormatter.securityEntries[$1]
+                let byHash = security.indices.sorted {
+                    let a = security[$0], b = security[$1]
                     let ha = NTFSFormatter.securityHash(a.descriptor), hb = NTFSFormatter.securityHash(b.descriptor)
                     return ha != hb ? ha < hb : a.id < b.id
                 }
@@ -441,7 +475,7 @@ public enum NTFSFormatter {
                     return viewEntry(key: Array(h[0..<8]), data: h, padding: [0x49, 0, 0x49, 0])
                 }
                 res(.indexRoot, indexRoot(type: 0, collation: 0x12, entries: sdh), name: "$SDH")
-                let sii = NTFSFormatter.securityEntries.indices.map { i -> [UInt8] in
+                let sii = security.indices.map { i -> [UInt8] in
                     let h = sdsHeader(i)
                     return viewEntry(key: Array(h[4..<8]), data: h)
                 }
@@ -579,11 +613,26 @@ public enum NTFSFormatter {
         ace(0x00, 0x0012_00A9, usersSID), ace(0x0B, 0xA000_0000, usersSID),
     ])
 
-    /// Security ids 0x100 (read-only system files) and 0x101 (system files that change).
+    /// Security ids 0x100 (read-only system files), 0x101 (system files that change) and 0x102
+    /// (the root directory, shared by new files and folders).
+    static let rootSecurityID: UInt32 = 0x102
     static let securityEntries: [(id: UInt32, descriptor: [UInt8])] = [
         (0x100, systemDescriptorWith(mask: 0x0012_0089)),
         (0x101, systemDescriptorWith(mask: 0x0012_019F)),
+        (rootSecurityID, rootDescriptor),
     ]
+
+    /// $SDS offsets: entries back to back, each 16-byte aligned (all fit in the first 256 KiB
+    /// block). Sorted by id, as $SII is.
+    static func securityLayout(legacyRoot: Bool) -> [(id: UInt32, descriptor: [UInt8], offset: Int)] {
+        var out: [(id: UInt32, descriptor: [UInt8], offset: Int)] = []
+        var offset = 0
+        for e in securityEntries where !(legacyRoot && e.id == rootSecurityID) {
+            out.append((e.id, e.descriptor, offset))
+            offset = (offset + 20 + e.descriptor.count + 15) & ~15
+        }
+        return out
+    }
 
     private static func systemDescriptorWith(mask: UInt32) -> [UInt8] {
         let aces = ace(0, mask, systemSID) + ace(0, mask, administratorsSID)

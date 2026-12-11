@@ -163,9 +163,8 @@ final class DiskStore: ObservableObject {
     /// into the extension: done off the main thread so a busy volume can't freeze the window.
     private func refreshVolumeInfo(_ bsd: String, _ url: URL) {
         Task.detached {
-            let v = try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey, .volumeAvailableCapacityKey])
-            let readOnly = v?.volumeIsReadOnly ?? false
-            let free = v?.volumeAvailableCapacity.map(Int64.init)
+            // Read through a fresh URL: the stored one would return its cached first values.
+            let (readOnly, free) = HostLogic.volumeInfo(url)
             await MainActor.run {
                 guard let i = self.disks.firstIndex(where: { $0.bsdName == bsd }), self.disks[i].mountURL == url else { return }
                 self.disks[i].isReadOnly = readOnly
@@ -233,7 +232,7 @@ final class DiskStore: ObservableObject {
     func mount(_ d: NTFSDisk) {
         guard !isWorking(d), let disk = raw[d.bsdName] else { return }
         busy.insert(d.bsdName)
-        Self.mount(disk) { [weak self] err in
+        Self.mount(disk, volume: d.displayName) { [weak self] err in
             self?.busy.remove(d.bsdName)
             if let err { self?.alert = "\(d.displayName)을(를) 연결하지 못했습니다.\n\(err)" }
         }
@@ -242,7 +241,7 @@ final class DiskStore: ObservableObject {
     func unmount(_ d: NTFSDisk, completion: ((Bool) -> Void)? = nil) {
         guard let disk = raw[d.bsdName], !busy.contains(d.bsdName) else { completion?(false); return }
         busy.insert(d.bsdName)
-        Self.unmount(disk, whole: false) { [weak self] err in
+        Self.unmount(disk, whole: false, volume: d.displayName) { [weak self] err in
             self?.busy.remove(d.bsdName)
             if let err { self?.alert = "\(d.displayName)을(를) 연결 해제하지 못했습니다.\n\(err)" }
             completion?(err == nil)
@@ -253,13 +252,13 @@ final class DiskStore: ObservableObject {
     func eject(_ d: NTFSDisk) {
         guard !isWorking(d), let disk = raw[d.bsdName], let whole = DADiskCopyWholeDisk(disk) else { return }
         busy.insert(d.bsdName)
-        Self.unmount(whole, whole: true) { [weak self] err in
+        Self.unmount(whole, whole: true, volume: d.displayName) { [weak self] err in
             if let err {
                 self?.busy.remove(d.bsdName)
                 self?.alert = "\(d.displayName)을(를) 꺼내지 못했습니다.\n\(err)"
                 return
             }
-            Self.eject(whole) { err in
+            Self.eject(whole, volume: d.displayName) { err in
                 self?.busy.remove(d.bsdName)
                 if let err { self?.alert = "디스크를 꺼내지 못했습니다.\n\(err)" }
             }
@@ -301,46 +300,70 @@ final class DiskStore: ObservableObject {
                     """
                 let sr = Self.runDeviceScript(script, device: d.bsdName,
                                               prompt: "NTFS Drive가 디스크를 검사하려고 합니다.")
-                if case .cancelled = sr {
-                    await MainActor.run {
-                        self.checking = nil
-                        if wasMounted, let disk = self.raw[d.bsdName] { Self.mount(disk) { _ in } }
-                    }
-                    return
-                }
-                var status: Int32 = 1, raw = "fsck_fskit을 실행하지 못했습니다."
-                switch sr {
-                case .ok(let o): status = 0; raw = o
-                case .failed(let o): raw = o
-                case .cancelled: break
-                }
-                let r: (status: Int32, output: String)? = (status, raw)
-                let output = (r?.output ?? "fsck_fskit을 실행하지 못했습니다.")
-                    .split(whereSeparator: \.isNewline)
-                    .filter { !$0.hasPrefix("fsck_fskit:") && !$0.hasPrefix("NSPOSIXErrorDomain") && !$0.hasPrefix("completed.") }
-                    .map { $0.hasPrefix("NTFS: ") ? String($0.dropFirst(6)) : String($0) }
-                    .joined(separator: "\n")
-                // The extension ends a completed check with "문제 없음" or "문제 N개 발견"; anything
-                // else means the check itself could not run (no problems were established).
-                let found = output.contains("개 발견")
-                let ok = r?.status == 0 && output.contains("문제 없음")
                 await MainActor.run {
-                    var summary: String
-                    if ok { summary = "문제를 찾지 못했습니다." }
-                    else if found { summary = "문제가 있습니다. Windows에서 chkdsk /f로 고치는 것을 권합니다." }
-                    else { summary = "검사를 실행하지 못했습니다. NTFS Drive 확장이 켜져 있는지 확인하세요." }
-                    if found && wasMounted { summary += " 손상이 커지지 않도록 다시 연결하지 않았습니다." }
-                    self.checkResult = CheckResult(disk: d.displayName, ok: ok, summary: summary, output: output)
                     self.checking = nil
-                    if wasMounted, !found, let disk = self.raw[d.bsdName] {
-                        Self.mount(disk) { err in
-                            if let err { self.alert = "검사 뒤 다시 연결하지 못했습니다.\n\(err)" }
+                    if case .cancelled = sr {
+                        // Nothing ran: the volume goes back as it was (or the user is told it didn't).
+                        if wasMounted {
+                            self.remountAfterCheck(d, cancelled: true) { msg in
+                                if let msg { self.mountOffer = MountOffer(id: d.bsdName, message: msg) }
+                            }
                         }
+                        return
+                    }
+                    self.refreshFullDiskAccess()
+                    let r = HostLogic.checkSummary(sr, extensionEnabled: self.extensionState != .disabled
+                                                       && self.extensionState != .missing,
+                                                   fullDiskAccess: self.fullDiskAccess, wasMounted: wasMounted)
+                    let show: (String?) -> Void = { note in
+                        self.checkResult = CheckResult(disk: d.displayName, ok: r.ok,
+                                                       summary: r.summary + (note.map { "\n\n" + $0 } ?? ""),
+                                                       output: r.output)
+                    }
+                    // Mounted again before the result sheet opens: an alert can't be shown over
+                    // the sheet, so a failed mount is told in the sheet itself.
+                    if wasMounted, !r.found {
+                        self.remountAfterCheck(d, cancelled: false) { msg in
+                            show(msg.map { $0 + "\n디스크 목록에서 ‘연결’을 눌러 다시 연결할 수 있습니다." })
+                        }
+                    } else {
+                        show(nil)
                     }
                 }
             }
         }
         if wasMounted { unmount(d, completion: finish) } else { finish(true) }
+    }
+
+    /// A volume a check unmounted and could not mount again: offered to be mounted from the alert.
+    struct MountOffer: Identifiable {
+        let id: String   // BSD name
+        let message: String
+    }
+    @Published var mountOffer: MountOffer?
+
+    /// Mounts `d` again after a check unmounted it; `done` gets nil once it is mounted, or the
+    /// message telling that it stays unmounted.
+    private func remountAfterCheck(_ d: NTFSDisk, cancelled: Bool, done: @escaping (String?) -> Void) {
+        let bsd = d.bsdName
+        let disk = raw[bsd]
+        if disk != nil { busy.insert(bsd) }
+        HostLogic.remountAfterCheck(
+            volume: d.displayName, cancelled: cancelled,
+            mount: disk.map { disk in { finished in Self.mount(disk, volume: d.displayName, done: finished) } },
+            done: { [weak self] msg in
+                if disk != nil { self?.busy.remove(bsd) }
+                done(msg)
+            })
+    }
+
+    /// The "연결" button of a mount offer.
+    func mount(bsdName: String) {
+        guard let d = disks.first(where: { $0.bsdName == bsdName }) else {
+            alert = "디스크를 찾을 수 없습니다. 디스크가 분리되었는지 확인하세요."
+            return
+        }
+        if !d.isMounted { mount(d) }
     }
 
     // MARK: Formatting through Disk Utility
@@ -436,7 +459,7 @@ final class DiskStore: ObservableObject {
                 case .ok:
                     self.formatSetupShown = false
                 case .cancelled: break
-                case .failed(let out):
+                case .failed(let out, _), .authFailed(let out):
                     // The sheet goes first: an alert can't be shown over it.
                     self.formatSetupShown = false
                     self.alert = "디스크 유틸리티에 NTFS 포맷을 추가하지 못했습니다.\n\(out.trimmingCharacters(in: .whitespacesAndNewlines))"
@@ -451,17 +474,18 @@ final class DiskStore: ObservableObject {
         set -e
         same() {
           dev=$1; shift
-          info=$(/usr/sbin/diskutil info -plist "$dev" 2>/dev/null) || { echo "선택한 디스크가 분리되어 작업하지 않았습니다."; exit 3; }
+          info=$(/usr/sbin/diskutil info -plist "$dev" 2>/dev/null) || { echo "선택한 디스크가 분리되어 작업하지 않았습니다."; exit __GUARD__; }
           while [ $# -gt 1 ]; do
             v=$(printf '%s' "$info" | /usr/bin/plutil -extract "$1" raw -o - - 2>/dev/null || true)
-            [ "$v" = "$2" ] || { echo "선택한 디스크가 바뀌어 작업하지 않았습니다 ($1)."; exit 3; }
+            [ "$v" = "$2" ] || { echo "선택한 디스크가 바뀌어 작업하지 않았습니다 ($1)."; exit __GUARD__; }
             shift 2
           done
         }
         # asuser <partition> <command...>: FSKit extensions are enabled per user, so fsck_fskit
         # must act for the user. Run as root they take the user from SUDO_UID (which
         # the authorization trampoline does not set); root still opens the device, which needs the app to
-        # have Full Disk Access. Our extension prints "NTFS: " lines once it runs.
+        # have Full Disk Access. Our extension prints "NTFS: " lines once it runs; without them
+        # the extension never got the disk (disabled, or no Full Disk Access): exit __NOEXT__.
         asuser() {
           shift
           if [ "$(/usr/bin/id -u)" != 0 ]; then "$@"; return; fi
@@ -469,12 +493,12 @@ final class DiskStore: ObservableObject {
           out=$(/bin/launchctl asuser __UID__ /usr/bin/env SUDO_UID=__UID__ "$@" 2>&1) || st=$?
           printf '%s\n' "$out"
           case "$out" in *"NTFS: "*) return $st ;; esac
-          echo "디스크 장치를 열지 못했습니다. 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근 권한에서 NTFS Drive를 켜고, 앱을 다시 연 뒤 시도하세요."
-          exit 1
+          echo "검사 도구가 NTFS Drive 확장으로 디스크를 열지 못했습니다 (종료 코드 $st)."
+          exit __NOEXT__
         }
         """.replacingOccurrences(of: "__UID__", with: String(getuid()))
-
-    enum ScriptResult { case ok(String), cancelled, failed(String) }
+        .replacingOccurrences(of: "__GUARD__", with: String(HostLogic.guardExitStatus))
+        .replacingOccurrences(of: "__NOEXT__", with: String(HostLogic.extensionNotReachedStatus))
 
     /// Runs a script that opens `device`. A physical disk's device needs root (the device nodes
     /// are root:operator 0640), so unless the user can open the device (a disk image they
@@ -485,11 +509,11 @@ final class DiskStore: ObservableObject {
         do {
             if access("/dev/\(device)", W_OK) == 0 {
                 let r = try run("/bin/sh", ["-c", merged])
-                return r.status == 0 ? .ok(r.output) : .failed(r.output)
+                return r.status == 0 ? .ok(r.output) : .failed(r.output, status: r.status)
             }
             return runPrivileged(merged, prompt: prompt)
         } catch {
-            return .failed(error.localizedDescription)
+            return .failed(error.localizedDescription, status: -1)
         }
     }
 
@@ -507,28 +531,34 @@ final class DiskStore: ObservableObject {
     nonisolated static func runPrivileged(_ script: String, prompt: String) -> ScriptResult {
         var authRef: AuthorizationRef?
         guard AuthorizationCreate(nil, nil, [], &authRef) == errAuthorizationSuccess, let auth = authRef else {
-            return .failed("관리자 권한을 요청하지 못했습니다.")
+            return .authFailed("관리자 권한을 요청하지 못했습니다.")
         }
         defer { AuthorizationFree(auth, [.destroyRights]) }
+        // Every C string handed to AuthorizationCopyRights must outlive the call.
         let status: OSStatus = kAuthorizationRightExecute.withCString { right in
-            prompt.withCString { text in
-                var item = AuthorizationItem(name: right, valueLength: 0, value: nil, flags: 0)
-                var promptItem = AuthorizationItem(name: kAuthorizationEnvironmentPrompt, valueLength: strlen(text),
-                                                   value: UnsafeMutableRawPointer(mutating: text), flags: 0)
-                return withUnsafeMutablePointer(to: &item) { ip in
-                    withUnsafeMutablePointer(to: &promptItem) { pp in
-                        var rights = AuthorizationRights(count: 1, items: ip)
-                        var env = AuthorizationEnvironment(count: 1, items: pp)
-                        return AuthorizationCopyRights(auth, &rights, &env,
-                                                       [.interactionAllowed, .extendRights, .preAuthorize], nil)
+            kAuthorizationEnvironmentPrompt.withCString { promptKey in
+                prompt.withCString { text in
+                    var item = AuthorizationItem(name: right, valueLength: 0, value: nil, flags: 0)
+                    var promptItem = AuthorizationItem(name: promptKey, valueLength: strlen(text),
+                                                       value: UnsafeMutableRawPointer(mutating: text), flags: 0)
+                    return withUnsafeMutablePointer(to: &item) { ip in
+                        withUnsafeMutablePointer(to: &promptItem) { pp in
+                            var rights = AuthorizationRights(count: 1, items: ip)
+                            var env = AuthorizationEnvironment(count: 1, items: pp)
+                            return AuthorizationCopyRights(auth, &rights, &env,
+                                                           [.interactionAllowed, .extendRights, .preAuthorize], nil)
+                        }
                     }
                 }
             }
         }
         if status == errAuthorizationCanceled { return .cancelled }
-        guard status == errAuthorizationSuccess else { return .failed("관리자 인증에 실패했습니다 (\(status)).") }
+        guard status == errAuthorizationSuccess else {
+            let why = status == errAuthorizationDenied ? "암호가 맞지 않거나 이 사용자에게 관리자 권한이 없습니다" : "오류 \(status)"
+            return .authFailed("관리자 인증에 실패했습니다 (\(why)).")
+        }
         guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "AuthorizationExecuteWithPrivileges") else {
-            return .failed("관리자 권한으로 실행할 수 없습니다.")
+            return .failed("관리자 권한으로 실행할 수 없습니다.", status: -1)
         }
         let execute = unsafeBitCast(sym, to: ExecuteWithPrivileges.self)
         // The trampoline reports no exit status, so the outer shell prints it last.
@@ -542,7 +572,7 @@ final class DiskStore: ObservableObject {
                 return argv.withUnsafeBufferPointer { execute(auth, "/bin/sh", [], $0.baseAddress!, &pipe) }
             }
         }
-        guard rc == errAuthorizationSuccess, let pipe else { return .failed("관리자 권한으로 실행하지 못했습니다 (\(rc)).") }
+        guard rc == errAuthorizationSuccess, let pipe else { return .failed("관리자 권한으로 실행하지 못했습니다 (\(rc)).", status: -1) }
         let data = FileHandle(fileDescriptor: fileno(pipe), closeOnDealloc: false).readDataToEndOfFile()
         fclose(pipe)
         var output = String(decoding: data, as: UTF8.self)
@@ -551,7 +581,7 @@ final class DiskStore: ObservableObject {
             exit = Int32(output[r.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1
             output = String(output[..<r.lowerBound])
         }
-        return exit == 0 ? .ok(output) : .failed(output)
+        return exit == 0 ? .ok(output) : .failed(output, status: exit)
     }
 
     nonisolated static func shellQuote(_ s: String) -> String {
@@ -560,39 +590,40 @@ final class DiskStore: ObservableObject {
 
     // MARK: Disk Arbitration helpers
 
-    private final class Box { let done: (String?) -> Void; init(_ d: @escaping (String?) -> Void) { done = d } }
-
-    private static func message(_ dissenter: DADissenter?) -> String? {
-        guard let dissenter else { return nil }
-        let status = DADissenterGetStatus(dissenter)
-        if let s = DADissenterGetStatusString(dissenter) as String?, !s.isEmpty { return s }
-        switch status {
-        case DAReturn(kDAReturnBusy): return "디스크를 사용 중인 앱이 있습니다. 파일을 닫고 다시 시도하세요."
-        case DAReturn(kDAReturnNotPermitted), DAReturn(kDAReturnNotPrivileged): return "권한이 없습니다."
-        default: return String(format: "오류 0x%08X", UInt32(bitPattern: status))
-        }
+    private final class Box {
+        let done: (String?) -> Void
+        let volume: String
+        let operation: DiskOperation
+        init(_ d: @escaping (String?) -> Void, _ volume: String, _ op: DiskOperation) { done = d; self.volume = volume; operation = op }
     }
 
-    private static func callback(_ done: @escaping (String?) -> Void) -> UnsafeMutableRawPointer {
-        Unmanaged.passRetained(Box(done)).toOpaque()
+    private static func message(_ dissenter: DADissenter?, _ box: Box) -> String? {
+        guard let dissenter else { return nil }
+        return HostLogic.diskArbitrationMessage(status: DADissenterGetStatus(dissenter),
+                                                statusString: DADissenterGetStatusString(dissenter) as String?,
+                                                operation: box.operation, volume: box.volume)
+    }
+
+    private static func callback(_ done: @escaping (String?) -> Void, _ volume: String, _ op: DiskOperation) -> UnsafeMutableRawPointer {
+        Unmanaged.passRetained(Box(done, volume, op)).toOpaque()
     }
 
     private static let daDone: DADiskMountCallback = { _, dissenter, ctx in
         let box = Unmanaged<Box>.fromOpaque(ctx!).takeRetainedValue()
-        box.done(message(dissenter))
+        box.done(message(dissenter, box))
     }
 
-    static func mount(_ disk: DADisk, done: @escaping (String?) -> Void) {
-        DADiskMount(disk, nil, DADiskMountOptions(kDADiskMountOptionDefault), daDone, callback(done))
+    static func mount(_ disk: DADisk, volume: String, done: @escaping (String?) -> Void) {
+        DADiskMount(disk, nil, DADiskMountOptions(kDADiskMountOptionDefault), daDone, callback(done, volume, .mount))
     }
 
-    static func unmount(_ disk: DADisk, whole: Bool, done: @escaping (String?) -> Void) {
+    static func unmount(_ disk: DADisk, whole: Bool, volume: String, done: @escaping (String?) -> Void) {
         let opts = DADiskUnmountOptions(whole ? kDADiskUnmountOptionWhole : kDADiskUnmountOptionDefault)
-        DADiskUnmount(disk, opts, daDone, callback(done))
+        DADiskUnmount(disk, opts, daDone, callback(done, volume, .unmount))
     }
 
-    static func eject(_ disk: DADisk, done: @escaping (String?) -> Void) {
-        DADiskEject(disk, DADiskEjectOptions(kDADiskEjectOptionDefault), daDone, callback(done))
+    static func eject(_ disk: DADisk, volume: String, done: @escaping (String?) -> Void) {
+        DADiskEject(disk, DADiskEjectOptions(kDADiskEjectOptionDefault), daDone, callback(done, volume, .eject))
     }
 
     // MARK: Processes

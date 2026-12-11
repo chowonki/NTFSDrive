@@ -48,19 +48,27 @@ public struct NTFSFile {
     }
     public var standardInfo: [UInt8]? { attribute(.standardInformation)?.value }
 
-    public var created: UInt64 { standardInfo.map { $0.u64(0) } ?? 0 }
-    public var modified: UInt64 { standardInfo.map { $0.u64(8) } ?? 0 }
-    public var changed: UInt64 { standardInfo.map { $0.u64(0x10) } ?? 0 }
-    public var accessed: UInt64 { standardInfo.map { $0.u64(0x18) } ?? 0 }
-    public var fileAttributes: UInt32 { standardInfo.map { $0.u32(0x20) } ?? 0 }
+    // A damaged (too short) $STANDARD_INFORMATION reads as zeros rather than out of bounds.
+    public var created: UInt64 { standardInfo.flatMap { $0.count >= 0x08 ? $0.u64(0) : nil } ?? 0 }
+    public var modified: UInt64 { standardInfo.flatMap { $0.count >= 0x10 ? $0.u64(8) : nil } ?? 0 }
+    public var changed: UInt64 { standardInfo.flatMap { $0.count >= 0x18 ? $0.u64(0x10) : nil } ?? 0 }
+    public var accessed: UInt64 { standardInfo.flatMap { $0.count >= 0x20 ? $0.u64(0x18) : nil } ?? 0 }
+    public var fileAttributes: UInt32 { standardInfo.flatMap { $0.count >= 0x24 ? $0.u32(0x20) : nil } ?? 0 }
     public var size: UInt64 { isDirectory ? 0 : (data?.size ?? 0) }
     public var allocatedSize: UInt64 {
         guard let d = data else { return 0 }
         return d.nonResident ? d.allocatedSize : UInt64((d.value.count + 7) / 8 * 8)
     }
+    /// The tag of a non-resident $REPARSE_POINT, read when the file was loaded.
+    var nonResidentReparseTag: UInt32? = nil
+
+    /// The file's reparse tag (nil without a $REPARSE_POINT). Reparse data that can't be read
+    /// (damaged, too short) gives 0: an unknown tag, so the file is treated as a placeholder
+    /// (unreadable data, no stream changes) rather than as an ordinary file.
     public var reparseTag: UInt32? {
-        guard let r = attribute(.reparsePoint), r.value.count >= 4 else { return nil }
-        return r.value.u32(0)
+        guard let r = attribute(.reparsePoint) else { return nil }
+        if r.nonResident { return nonResidentReparseTag ?? 0 }
+        return r.value.count >= 4 ? r.value.u32(0) : 0
     }
 }
 
@@ -69,7 +77,8 @@ public struct DirEntry {
     public let reference: UInt64
     public let fileName: FileNameAttr
     public var record: UInt64 { MFTRef.record(reference) }
-    public var name: String { fileName.nameString }
+    /// The name as macOS sees it (Windows-safe stand-ins mapped back, see `NTFSNames`).
+    public var name: String { NTFSNames.displayName(fileName.name) }
     public var isDirectory: Bool { fileName.fileAttributes & FileAttr.directory != 0 }
 }
 
@@ -80,7 +89,7 @@ public final class NTFSVolume {
     public var recordSize: Int { boot.mftRecordSize }
     var mftData: Attribute!
     var upcase: [UInt16] = []
-    public private(set) var volumeName = ""
+    public internal(set) var volumeName = ""
     public private(set) var ntfsVersion: (UInt8, UInt8) = (0, 0)
     public internal(set) var volumeFlags: UInt16 = 0
     var writing = false
@@ -92,6 +101,10 @@ public final class NTFSVolume {
     /// Files unlinked while still open: nameless but kept until `releaseOrphan`.
     var orphans: Set<UInt64> = []
     let lock = NSRecursiveLock()
+    /// Creates files the way NTFS Drive 1.0.x did: each new record gets its own copy of the
+    /// parent's security descriptor instead of a $Secure id. Only for testing how such files
+    /// are handled.
+    public var legacyInlineSecurity = false
     private var recordCache: [UInt64: MFTRecord] = [:]
     private var recordCacheOrder: [UInt64] = []
 
@@ -107,13 +120,16 @@ public final class NTFSVolume {
         let rec0 = MFTRecord(number: 0, bytes: mftBytes)
         guard rec0.isValid else { throw NTFSError.corrupt("$MFT record") }
         let frags = try rec0.attributes().filter { $0.type == AttrType.data.rawValue && $0.name.isEmpty }
-        guard !frags.isEmpty else { throw NTFSError.corrupt("$MFT has no data") }
+        guard !frags.isEmpty, frags.allSatisfy(\.nonResident) else { throw NTFSError.corrupt("$MFT has no data") }
         mftData = Self.merge(frags)
+        try validate(mftData)
         // A large MFT keeps the rest of its runlist in extension records (via $ATTRIBUTE_LIST).
         let mftFile = try file(0)
         if let d = mftFile.data { mftData = d }
         try loadUpcase()
         try loadVolumeInfo()
+        // New data goes after the MFT zone (kept free for $MFT to grow into).
+        allocHint = Int64(mftZone().upperBound) % Int64(max(boot.totalClusters, 1))
     }
 
     // MARK: Records
@@ -121,8 +137,8 @@ public final class NTFSVolume {
     func readRecord(_ n: UInt64) throws -> MFTRecord {
         lock.lock(); defer { lock.unlock() }
         if let r = recordCache[n] { return r }
-        let byteOfs = n * UInt64(recordSize)
-        guard byteOfs + UInt64(recordSize) <= mftData.dataSize else { throw NTFSError.notFound }
+        let (byteOfs, overflow) = n.multipliedReportingOverflow(by: UInt64(recordSize))
+        guard !overflow, byteOfs + UInt64(recordSize) <= mftData.dataSize else { throw NTFSError.notFound }
         var b = try readNonResident(mftData, offset: byteOfs, count: recordSize)
         guard Array(b[0..<4]) == Array("FILE".utf8) else {
             if b.allSatisfy({ $0 == 0 }) || Array(b[0..<4]) == Array("BAAD".utf8) { throw NTFSError.notFound }
@@ -130,6 +146,11 @@ public final class NTFSVolume {
         }
         try Fixup.apply(&b)
         let r = MFTRecord(number: n, bytes: b)
+        // The header fields every parser and editor relies on.
+        guard r.bytesAllocated <= b.count, r.bytesInUse <= r.bytesAllocated, r.attrsOffset >= 0x18,
+              r.attrsOffset + 8 <= r.bytesInUse else {
+            throw NTFSError.corrupt("record \(n) header")
+        }
         recordCache[n] = r
         recordCacheOrder.append(n)
         if recordCacheOrder.count > 4096 {
@@ -144,6 +165,12 @@ public final class NTFSVolume {
         recordCache[n] = nil
     }
 
+    func clearRecordCache() {
+        lock.lock(); defer { lock.unlock() }
+        recordCache = [:]
+        recordCacheOrder = []
+    }
+
     func cacheRecord(_ r: MFTRecord) {
         lock.lock(); defer { lock.unlock() }
         if recordCache[r.number] == nil { recordCacheOrder.append(r.number) }
@@ -153,13 +180,21 @@ public final class NTFSVolume {
     public func file(_ n: UInt64) throws -> NTFSFile {
         lock.lock(); defer { lock.unlock() }
         let base = try readRecord(n)
-        guard base.inUse, base.baseRecord == 0 else { throw NTFSError.notFound }
+        guard base.inUse, !base.isExtension else { throw NTFSError.notFound }
         var recs = try base.attributes()
         var extensions: [UInt64] = []
         let listRec = recs.first { $0.type == AttrType.attributeList.rawValue }
         if let listRec {
-            let list = listRec.nonResident ? try readNonResident(Self.merge([listRec]), offset: 0, count: Int(listRec.dataSize))
-                                           : listRec.value
+            let list: [UInt8]
+            if listRec.nonResident {
+                let a = Self.merge([listRec])
+                try validate(a)
+                // Windows keeps attribute lists far below this; a bigger size is damage.
+                guard a.dataSize <= 1 << 20 else { throw NTFSError.corrupt("attribute list size in record \(n)") }
+                list = try readNonResident(a, offset: 0, count: Int(a.dataSize))
+            } else {
+                list = listRec.value
+            }
             var seen: Set<UInt64> = [n]
             var p = 0
             while p + 0x1A <= list.count {
@@ -170,7 +205,7 @@ public final class NTFSVolume {
                     seen.insert(rec)
                     extensions.append(rec)
                     let er = try readRecord(rec)
-                    if er.inUse, er.baseRecord == n { recs += try er.attributes() }
+                    if er.inUse, er.isExtension, er.baseRecord == n { recs += try er.attributes() }
                 }
                 p += len
             }
@@ -184,10 +219,114 @@ public final class NTFSVolume {
                 groups.append([r])
             }
         }
+        for g in groups where g.count > 1 { try checkFragmentChain(g, record: n) }
         var attrs = groups.map { Self.merge($0) }
         if let listRec { attrs.append(Self.merge([listRec])) }
-        return NTFSFile(record: n, sequence: base.sequence, linkCount: base.linkCount, isDirectory: base.isDirectory,
-                        attributes: attrs, hasAttributeList: listRec != nil, extensionRecords: extensions)
+        for i in attrs.indices { attrs[i].owner = n }
+        for a in attrs {
+            try validate(a)
+            try validateSizes(a, record: n)
+        }
+        var f = NTFSFile(record: n, sequence: base.sequence, linkCount: base.linkCount, isDirectory: base.isDirectory,
+                         attributes: attrs, hasAttributeList: listRec != nil, extensionRecords: extensions)
+        if let r = f.attribute(.reparsePoint), r.nonResident {
+            // Placeholders (cloud files, WOF …) may keep their reparse data out of the record.
+            if let b = try? read(r, offset: 0, count: 4), b.count == 4 { f.nonResidentReparseTag = b.u32(0) }
+        }
+        if !f.isDirectory, let tag = f.reparseTag, let why = Self.placeholderReason(tag: tag, file: f, clusterSize: clusterSize),
+           let i = f.attributes.firstIndex(where: { $0.type == AttrType.data.rawValue && $0.name.isEmpty }) {
+            f.attributes[i].unavailableReason = why
+        }
+        return f
+    }
+
+    /// Rejects runlists and sizes that point outside the volume or would overflow byte
+    /// arithmetic, so code mapping VCNs to disk offsets can rely on plain arithmetic.
+    func validate(_ a: Attribute) throws {
+        guard a.nonResident else { return }
+        let what = "attribute 0x\(String(a.type, radix: 16))"
+        let limit = UInt64(Int64.max)
+        guard a.allocatedSize <= limit, a.dataSize <= limit, a.initializedSize <= limit else {
+            throw NTFSError.corrupt("\(what) size")
+        }
+        let maxVCN = Int64.max / Int64(clusterSize)
+        let total = Int64(boot.totalClusters)
+        for r in a.runs {
+            guard r.vcn >= 0, r.length > 0, r.vcn <= maxVCN - r.length else { throw NTFSError.corrupt("\(what) VCN range") }
+            if let lcn = r.lcn, lcn < 0 || lcn > total - r.length {
+                throw NTFSError.corrupt("\(what) clusters \(lcn)+\(r.length) outside the volume")
+            }
+        }
+    }
+
+    /// The fragments of a non-resident attribute split over several attribute records must
+    /// chain: the first starts at VCN 0, each next one starts right after the previous one, and
+    /// each one's runs cover exactly its VCN range. Overlapping or repeated fragments would
+    /// otherwise merge into a runlist that maps the same VCNs more than once.
+    func checkFragmentChain(_ frags: [AttrRecord], record n: UInt64) throws {
+        let what = "attribute 0x\(String(frags[0].type, radix: 16)) in record \(n)"
+        var next: Int64 = 0
+        for f in frags.sorted(by: { $0.lowestVCN < $1.lowestVCN }) {
+            guard f.lowestVCN == next else { throw NTFSError.corrupt("\(what): fragment at VCN \(f.lowestVCN), expected \(next)") }
+            var covered: Int64 = 0
+            for r in f.runs {
+                let (sum, overflow) = covered.addingReportingOverflow(r.length)
+                guard !overflow else { throw NTFSError.corrupt("\(what): runs overflow") }
+                covered = sum
+            }
+            let (span, o1) = f.highestVCN.subtractingReportingOverflow(f.lowestVCN)
+            let (count, o2) = span.addingReportingOverflow(1)
+            guard !o1, !o2, count == covered else { throw NTFSError.corrupt("\(what): fragment runs don't cover its VCNs") }
+            let (end, o3) = f.highestVCN.addingReportingOverflow(1)
+            guard !o3 else { throw NTFSError.corrupt("\(what): VCN range") }
+            next = end
+        }
+    }
+
+    /// A non-resident attribute's sizes must agree with each other and with its runs: data
+    /// and initialized size within the allocation, and the allocation within what the runs map
+    /// (compressed attributes excepted). Code that sizes buffers from them (index bitmaps,
+    /// attribute lists) relies on that.
+    func validateSizes(_ a: Attribute, record n: UInt64) throws {
+        guard a.nonResident else { return }
+        let what = "attribute 0x\(String(a.type, radix: 16)) in record \(n)"
+        guard a.dataSize <= a.allocatedSize, a.initializedSize <= a.allocatedSize else {
+            throw NTFSError.corrupt("\(what): sizes \(a.dataSize)/\(a.initializedSize) exceed allocation \(a.allocatedSize)")
+        }
+        if !a.isCompressed {
+            // Validated runs end below Int64.max bytes, so this can't overflow.
+            let mapped = UInt64(a.runs.map { $0.vcn + $0.length }.max() ?? 0) * UInt64(clusterSize)
+            guard a.allocatedSize <= mapped else { throw NTFSError.corrupt("\(what): allocation \(a.allocatedSize) beyond its runs") }
+        }
+    }
+
+    /// Why a file's unnamed $DATA does not hold its contents, judged by its reparse tag (nil:
+    /// the data is the file's own). WOF-compressed, deduplicated, HSM/tiered and not yet
+    /// downloaded cloud files keep a sparse or empty stand-in there; returning it would hand out
+    /// zeros as if they were the file.
+    static func placeholderReason(tag: UInt32, file f: NTFSFile, clusterSize: Int) -> String? {
+        let hex = String(format: "0x%08X", tag)
+        // Name surrogates (symbolic links, junctions) have no data of their own.
+        if tag & 0x2000_0000 != 0 { return nil }
+        // Cloud Files (OneDrive …): readable once fully downloaded ("hydrated").
+        if tag & 0xFFFF_0FFF == 0x9000_001A {
+            guard let d = f.data else { return nil }
+            let recall: UInt32 = 0x1000 | 0x4_0000 | 0x40_0000   // OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
+            var dehydrated = f.fileAttributes & recall != 0
+            if d.nonResident {
+                let cs = UInt64(clusterSize)
+                // Validated runs end below Int64.max bytes, so these products can't overflow.
+                let holes = d.runs.contains { $0.lcn == nil && UInt64($0.vcn) * cs < d.dataSize }
+                let mappedEnd = d.runs.map { UInt64($0.vcn + $0.length) * cs }.max() ?? 0
+                dehydrated = dehydrated || holes || mappedEnd < d.dataSize || d.initializedSize < d.dataSize
+            }
+            return dehydrated ? "cloud file that is not downloaded (reparse tag \(hex))" : nil
+        }
+        switch tag {
+        case 0x8000_0017: return "Windows-compressed file (WOF/CompactOS, reparse tag \(hex)); decompress it in Windows (compact /u)"
+        case 0x8000_0013: return "deduplicated file (reparse tag \(hex)); its data is in the dedup chunk store"
+        default: return "file whose data is stored outside this volume (reparse tag \(hex))"
+        }
     }
 
     static func merge(_ frags: [AttrRecord]) -> Attribute {
@@ -255,6 +394,7 @@ public final class NTFSVolume {
     public func read(_ a: Attribute, offset: UInt64, count: Int) throws -> [UInt8] {
         let size = a.size
         guard offset < size, count > 0 else { return [] }
+        if let why = a.unavailableReason { throw NTFSError.io(why) }
         let n = Int(min(UInt64(count), size - offset))
         if !a.nonResident { return Array(a.value[Int(offset)..<Int(offset) + n]) }
         if a.isEncrypted { throw NTFSError.unsupported("encrypted file (EFS)") }
@@ -269,6 +409,10 @@ public final class NTFSVolume {
     }
 
     private func readCompressed(_ a: Attribute, offset: UInt64, count: Int) throws -> [UInt8] {
+        // Windows uses 16-cluster units; anything far off that is damage.
+        guard a.compressionUnit <= 8, (1 << a.compressionUnit) * clusterSize <= 16 << 20 else {
+            throw NTFSError.corrupt("compression unit \(a.compressionUnit)")
+        }
         let unitClusters = 1 << a.compressionUnit
         let unitBytes = unitClusters * clusterSize
         var out = [UInt8]()
@@ -307,7 +451,8 @@ public final class NTFSVolume {
     private func loadUpcase() throws {
         let f = try file(MFTRef.upCase)
         guard let d = f.data else { throw NTFSError.corrupt("$UpCase") }
-        let b = try read(d, offset: 0, count: Int(d.size))
+        // 65536 UTF-16 units; anything past that is ignored.
+        let b = try read(d, offset: 0, count: Int(min(d.size, 2 * 65536)))
         upcase = (0..<(b.count / 2)).map { b.u16(2 * $0) }
         if upcase.count < 65536 { upcase += (upcase.count..<65536).map { UInt16($0) } }
     }
@@ -364,7 +509,11 @@ public final class NTFSVolume {
         if let b = bitmapCache { return b }
         let f = try file(MFTRef.bitmap)
         guard let d = f.data else { throw NTFSError.corrupt("$Bitmap") }
-        let b = try read(d, offset: 0, count: Int(d.size))
+        // One bit per cluster; a shorter $Bitmap would leave clusters without a bit.
+        let need = Int((boot.totalClusters + 7) / 8)
+        guard d.size >= UInt64(need) else { throw NTFSError.corrupt("$Bitmap is \(d.size) bytes, needs \(need)") }
+        let b = try read(d, offset: 0, count: need)
+        guard b.count == need else { throw NTFSError.corrupt("$Bitmap") }
         bitmapCache = b
         return b
     }

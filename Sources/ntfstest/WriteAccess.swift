@@ -187,6 +187,46 @@ let writeAccessScenarios: [Scenario] = [
         return []
     },
 
+    // A dangling .Trashes entry and an unindexed neighbour can give the same three findings
+    // even when the neighbour belongs to a different name. Never relink by proximity.
+    Scenario(name: "write_access_dangling_trash_and_unindexed_record") {
+        let path = try interruptedImage("wa_trash") { v in
+            _ = try v.create(in: MFTRef.root, name: ".Trashes", directory: true)
+        }
+        let v = try open(path, writable: false)
+        let old = try v.resolve("/.Trashes").record
+        let other = old + 1
+        let raw = try RawImage(path)
+        guard let bm = try v.file(MFTRef.mft).attribute(.bitmap), let run = bm.runs.first,
+              let lcn = run.lcn, other / 8 < UInt64(run.length) * UInt64(v.clusterSize),
+              other < UInt64(try mftLayout(v).records) else { throw TestFailure(description: "fixture: $MFT bitmap") }
+        let start = UInt64(lcn) * UInt64(v.clusterSize)
+        let byte = start + old / 8
+        try expect(raw.read(start + other / 8, 1)[0] & (1 << UInt8(other % 8)) == 0, "fixture: neighbour already allocated")
+        raw.write(try raw.recordOffset(other), raw.read(try raw.recordOffset(old), raw.recordSize))
+        try raw.editRecord(old) { $0.setLE16(0x16, 0) }
+        raw.write(byte, [raw.read(byte, 1)[0] & ~(1 << UInt8(old % 8))])
+        for name in [".Trashes", ".Another"] {
+            try raw.editRecord(other) { b in
+                b.setLE32(0x2C, UInt32(other))
+                guard let p = RawImage.findAttribute(b, 0x30) else { throw TestFailure(description: "fixture: $FILE_NAME") }
+                let value = p + Int(b.le16(p + 0x14))
+                try expect(Int(b[value + 0x40]) == name.utf16.count, "fixture: name length")
+                for (i, u) in name.utf16.enumerated() { b.setLE16(value + 0x42 + i * 2, u) }
+            }
+            let report = try open(path, writable: false).checkReport()
+            // (A name no directory lists is what an interrupted create, rename or delete
+            // leaves: harmless, a leak. The other two are damage.)
+            let expected = ["record \(other): in-use true but MFT bitmap false",
+                            "dir \(MFTRef.root): \".Trashes\" → free record \(old)"]
+            try expect(report.problems.sorted() == expected.sorted()
+                       && report.leaks == ["record \(other): 1 names, 0 index entries (a name no directory lists)"],
+                       "\(name): \(report.problems) \(report.leaks)")
+            try expectRefused(path, { $0 == .problemsFound }, "dangling .Trashes beside \(name)")
+        }
+        return []
+    },
+
     // Windows hibernated / Fast Startup: its memory image holds file system state. Refused with
     // that reason, whatever the check says.
     Scenario(name: "write_access_refused_when_hibernated") {
@@ -349,13 +389,14 @@ let writeAccessScenarios: [Scenario] = [
         let o = try open(path, writable: false).file(orphan)
         try expect(o.fileNames.isEmpty && o.data?.size == 200_000, "the orphan was touched")
 
-        // A nameless record that still claims links is damage, not a leak.
+        // A nameless record that claims more than one link is damage, not a leak (count 1 is
+        // what 1.0/1.1 left: Review6.swift).
         let bad = try interruptedImage("wa_nameless") { v in
             let f = try v.create(in: MFTRef.root, name: "gone.bin", directory: false)
             try v.remove(from: MFTRef.root, name: "gone.bin", keepOpen: true)
             orphan = f.record
         }
-        try RawImage(bad).editRecord(orphan) { $0.setLE16(0x12, 1) }
+        try RawImage(bad).editRecord(orphan) { $0.setLE16(0x12, 2) }
         try expectRefused(bad, { $0 == .problemsFound }, "nameless record with a link count")
         return []
     },

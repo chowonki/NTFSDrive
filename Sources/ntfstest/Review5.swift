@@ -68,7 +68,8 @@ let review5Scenarios: [Scenario] = [
         try v.rename(from: e, name: "elsewhere.txt", to: e, newName: "elsewhere2.txt", replace: false)
         try v.rename(from: e, name: "elsewhere2.txt", to: d, newName: "here.txt", replace: false)
         try expect(try nameSpaces(v, f) == ["\(alias):2", "\(long):1", "here.txt:0", "link2:0"], "moved beside the alias: \(try nameSpaces(v, f))")
-        try expect(try v.file(f).linkCount == 3, "link count \(try v.file(f).linkCount)")
+        // Three links; the header counts the DOS name too.
+        try expect(try v.file(f).links == 3 && v.file(f).linkCount == 4, "links \(try v.file(f).links), link count \(try v.file(f).linkCount)")
         try checkOpen(v, "link moved beside the alias")
         // The alias still belongs to the long name: it goes with it.
         try v.remove(from: d, name: long)

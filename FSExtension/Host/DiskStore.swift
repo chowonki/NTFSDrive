@@ -594,7 +594,7 @@ final class DiskStore: ObservableObject {
         var pipe: UnsafeMutablePointer<FILE>?
         let rc: OSStatus = outer.withCString { o in
             script.withCString { sc in
-                var argv: [UnsafeMutablePointer<CChar>?] = [strdup("-c"), strdup(o), strdup(sc), nil]
+                let argv: [UnsafeMutablePointer<CChar>?] = [strdup("-c"), strdup(o), strdup(sc), nil]
                 defer { argv.forEach { free($0) } }
                 return argv.withUnsafeBufferPointer { execute(auth, "/bin/sh", [], $0.baseAddress!, &pipe) }
             }

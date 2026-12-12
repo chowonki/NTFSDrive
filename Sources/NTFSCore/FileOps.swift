@@ -73,7 +73,7 @@ extension NTFSVolume {
         var written = false
         do {
             var ed = RecordEditor(MFTRecord(number: n, bytes: emptyRecord(n, sequence: seq, inUse: true, directory: directory)))
-            ed.b.put16(0x12, 1)   // link count
+            ed.b.put16(0x12, 1)   // link count: one $FILE_NAME
 
             var si = [UInt8].zeros(Self.siSize)
             si.put64(0, now); si.put64(8, now); si.put64(0x10, now); si.put64(0x18, now)
@@ -342,7 +342,9 @@ extension NTFSVolume {
 
     // MARK: Times and flags
 
-    func patchStandardInfo(_ record: UInt64, _ body: (inout [UInt8]) -> Void) throws {
+    /// `unordered`: only times (or the archive bit) change, harmless in any order relative to
+    /// the other writes (see `AlignedDevice.writeDeferred`).
+    func patchStandardInfo(_ record: UInt64, unordered: Bool = false, _ body: (inout [UInt8]) -> Void) throws {
         let f = try file(record)
         guard let si = f.attribute(.standardInformation), !si.nonResident, si.value.count >= 0x30 else {
             throw NTFSError.corrupt("$STANDARD_INFORMATION")
@@ -353,20 +355,20 @@ extension NTFSVolume {
         var ed = RecordEditor(try readRecord(frag.record))
         guard let p = ed.find(AttrType.standardInformation.rawValue) else { throw NTFSError.corrupt("$STANDARD_INFORMATION") }
         ed.patchResident(at: p, valueOffset: 0, v)
-        try writeRecord(ed.record)
+        try writeRecord(ed.record, unordered: unordered)
         pendingDirUpdates.insert(record)
     }
 
     func markModified(_ record: UInt64) throws {
         let now = NTFSTime.now()
-        try patchStandardInfo(record) { v in
+        try patchStandardInfo(record, unordered: true) { v in
             v.put64(8, now); v.put64(0x10, now)
             v.put32(0x20, v.u32(0x20) | FileAttr.archive)
         }
     }
 
     private func touch(_ record: UInt64, modified: UInt64) throws {
-        try patchStandardInfo(record) { v in v.put64(8, modified); v.put64(0x10, modified) }
+        try patchStandardInfo(record, unordered: true) { v in v.put64(8, modified); v.put64(0x10, modified) }
     }
 
     /// Sets any of the times (NTFS time units); nil leaves a time unchanged.
@@ -375,7 +377,7 @@ extension NTFSVolume {
         lock.lock(); defer { lock.unlock() }
         _ = try live(record, sequence)
         try beginWriting()
-        try patchStandardInfo(record) { v in
+        try patchStandardInfo(record, unordered: true) { v in
             if let t = created { v.put64(0, t) }
             if let t = modified { v.put64(8, t) }
             v.put64(0x10, changed ?? NTFSTime.now())
@@ -422,7 +424,8 @@ extension NTFSVolume {
                 guard let cur = FileNameAttr(ed.residentValue(at: p)),
                       cur.parentRecord == old.parentRecord, cur.name == old.name, cur.namespace == old.namespace else { continue }
                 try ed.setResidentValue(at: p, new.encoded())
-                try writeRecord(ed.record)
+                // Same name, same length: only the copied times, sizes and attributes change.
+                try writeRecord(ed.record, unordered: true)
                 return
             }
         }
@@ -445,7 +448,7 @@ extension NTFSVolume {
         let f = try file(e.record)
         if f.record < MFTRef.firstUser { throw NTFSError.readOnly("system file") }
         if f.isDirectory, !(try list(f)).isEmpty { throw NTFSError.notEmpty }
-        let gone = namesToRemove(f, entry: e)
+        let gone = try namesToRemove(f, entry: e, in: dir)
         // Only this name goes (with its DOS alias); the file's other names (hard links) stay,
         // and the file itself is freed with its last name. One change: the index entries and
         // the record are changed together or not at all.
@@ -457,6 +460,10 @@ extension NTFSVolume {
         try beginWriting()
         try undoable {
             for n in gone { try indexRemove(dir: dirRecord, reference: f.reference, name: n.name) }
+            // The record loses the name (or is freed) only after every change of the directory
+            // still on its way to the disk: one may still list the name there (a B-tree split
+            // that moved the entry, a block not linked yet; see `AlignedDevice.awaitGroups`).
+            dev.awaitGroups([dirRecord])
             if remaining.isEmpty && !keepOpen {
                 try release(f)
             } else {
@@ -467,13 +474,16 @@ extension NTFSVolume {
         let now = NTFSTime.now()
         try touch(dirRecord, modified: now)
         // The file's change time follows its link count, as on other file systems.
-        if !remaining.isEmpty { try? patchStandardInfo(f.record) { v in v.put64(0x10, now) } }
+        if !remaining.isEmpty { try? patchStandardInfo(f.record, unordered: true) { v in v.put64(0x10, now) } }
     }
 
+    /// Frees a file whose index entries are gone. In this order, each step safe if the ones
+    /// after it never happen (see `AlignedDevice`): the base record (the file is gone; its
+    /// extension records, no longer named by a record in use, are only leftovers), then the
+    /// extension records, then the reparse point index entry (an entry for a file that is not
+    /// there is harmless, a link missing from it is not), then the clusters, which nothing
+    /// refers to any more.
     private func release(_ f: NTFSFile) throws {
-        // A link's entry in the reparse point index goes first (it must not outlive the file).
-        if f.attribute(.reparsePoint) != nil { try reparseIndexRemove(reference: f.reference) }
-        for a in f.attributes where a.nonResident { try freeClusters(a.runs) }
         // Only extension records that really belong to the file (a damaged list could name
         // another file's record).
         let own = f.extensionRecords.filter { n in
@@ -482,6 +492,8 @@ extension NTFSVolume {
         }
         try releaseRecords([f.record] + own)
         pendingDirUpdates.remove(f.record)
+        if f.attribute(.reparsePoint) != nil { try reparseIndexRemove(reference: f.reference) }
+        for a in f.attributes where a.nonResident { try freeClusters(a.runs) }
     }
 
     /// Frees a file that was unlinked while open, once its last user is gone.
@@ -491,6 +503,9 @@ extension NTFSVolume {
         let f = try file(record)
         guard f.sequence == sequence, f.fileNames.isEmpty else { orphans.remove(record); return }
         try beginWriting()
+        // Its directory entries went in an earlier change; whatever of its directories is
+        // still on its way to the disk goes first.
+        dev.awaitAllWrites()
         try release(f)
         orphans.remove(record)
     }
@@ -504,22 +519,58 @@ extension NTFSVolume {
     }
 
     /// The entry's name in this directory plus its DOS 8.3 alias, if it has one.
-    private func namesToRemove(_ f: NTFSFile, entry e: DirEntry) -> [FileNameAttr] {
-        var out = [e.fileName]
-        let parent = e.fileName.parentRecord
-        // The alias belongs to the Win32 name in the same directory. (Hard links made here next
-        // to a DOS alias are POSIX names, so that pair is unambiguous; should a file still have
-        // several Win32 names there, the alias goes with the last of them.)
-        if e.fileName.namespace == 1,
-           !f.fileNames.contains(where: { $0.namespace == 1 && $0.parentRecord == parent && $0.name != e.fileName.name }),
-           let dos = f.fileNames.first(where: { $0.namespace == 2 && $0.parentRecord == parent }) {
-            out.append(dos)
+    private func namesToRemove(_ f: NTFSFile, entry e: DirEntry, in dir: NTFSFile) throws -> [FileNameAttr] {
+        // Use the namespace in the record when locating the attribute to remove. A
+        // skipped, unreadable name could be a link that still needs the record.
+        let names = f.fileNames
+        guard names.count == f.attributes.filter({ $0.type == AttrType.fileName.rawValue }).count,
+              names.allSatisfy({ !$0.name.isEmpty && $0.namespace <= 3 }),
+              e.reference == f.reference, e.fileName.parentRecord == dir.record,
+              e.fileName.namespace <= 3, e.fileName.namespace != 2,
+              let stored = names.first(where: { $0.parentRecord == dir.record && $0.name == e.fileName.name }),
+              stored.namespace != 2 else { throw NTFSError.corrupt("file names of record \(f.record)") }
+        let aliases = names.filter { $0.namespace == 2 }
+        guard let dos = aliases.first else { return [stored] }
+        let partners = names.filter { $0.namespace == 1 && $0.parentRecord == dos.parentRecord }
+        guard aliases.count == 1, !partners.isEmpty else { throw NTFSError.corrupt("DOS name of record \(f.record)") }
+        guard dos.parentRecord == dir.record else { return [stored] }
+
+        // Lookup by alias returns the long name from the record. Check both raw keys
+        // before removing either, so a stale namespace cannot leave an alias behind.
+        for fn in [stored, dos] {
+            let key = try indexEntry(dir, units: fn.name, exact: true)
+            guard key.reference == f.reference, key.fileName.parentRecord == dir.record,
+                  key.fileName.namespace == fn.namespace else {
+                throw NTFSError.corrupt("index name of record \(f.record)")
+            }
         }
-        return out
+        // With several Win32 names (hard links ntfs-3g makes beside the pair) the last one
+        // takes the alias with it. The name the alias itself was used for (`viaAlias`: lookup
+        // gave the first Win32 name for it) goes with the alias in any case: the 8.3 name is
+        // what the caller wants gone, and its index entry would otherwise stay in the way of a
+        // name put in its place.
+        return stored.namespace == 1 && (partners.count == 1 || e.viaAlias) ? [stored, dos] : [stored]
     }
 
-    /// Removes $FILE_NAMEs from the file's records (base or extension) and lowers the link
-    /// count; the attribute list, if any, is rebuilt and emptied extension records are freed.
+    /// The link count a record header must hold for `rs`: the number of $FILE_NAME attributes
+    /// in the base record and its extension records, the DOS (8.3) names included. That is
+    /// what Windows keeps there (a file with a Win32 name and a separate DOS name has 2), what
+    /// Linux ntfs3 compares it with and what ntfs-3g adds and subtracts per name. The number of
+    /// links user space sees (st_nlink) is another one: the names that are not DOS names.
+    /// Every change of a file's names writes this number rather than adding to the old one,
+    /// so a count that was off (see `CheckReport.leaks`) is right again afterwards.
+    func nameCount(_ rs: FileRecords) -> UInt16 {
+        var n = 0
+        for rec in [rs.base] + rs.extensions {
+            if let ed = rs.eds[rec] { n += ed.all(AttrType.fileName.rawValue).count }
+        }
+        return UInt16(min(n, Int(UInt16.max)))
+    }
+
+    /// Removes $FILE_NAMEs from the file's records (base or extension) and sets the link
+    /// count to the names that are left (a DOS name removed with its Win32 name counts like
+    /// any other); the attribute list, if any, is rebuilt and emptied extension records are
+    /// freed.
     private func removeFileNames(_ f: NTFSFile, _ names: [FileNameAttr]) throws {
         var rs = try loadRecords(f.record)
         for rec in [f.record] + rs.extensions {
@@ -530,12 +581,11 @@ extension NTFSVolume {
                     try ed.remove(at: p)
                 }
             }
-            if rec == f.record {
-                let links = names.filter { $0.namespace != 2 }.count
-                ed.b.put16(0x12, UInt16(max(0, Int(ed.b.u16(0x12)) - links)))
-            }
             rs.eds[rec] = ed
         }
+        var counted = rs.eds[f.record]!
+        counted.b.put16(0x12, nameCount(rs))
+        rs.eds[f.record] = counted
         // When names are all that is left in the extension records and the base record has
         // room for them again, they come back and the attribute list goes away.
         var base = rs.eds[f.record]!
@@ -605,7 +655,7 @@ extension NTFSVolume {
 
     // MARK: Hard links
 
-    /// The most names a file may have (the NTFS limit).
+    /// The most links a file may have (the NTFS limit; a DOS 8.3 name is not a link).
     public static let maximumLinkCount = 1024
 
     /// Writes `rs` with one more $FILE_NAME: in the base record when it (and the attribute
@@ -641,7 +691,8 @@ extension NTFSVolume {
     /// Makes a hard link: gives the file `record` one more name, `name` in the directory
     /// `dirRecord` (the same directory as another name of it, or any other). The file gets one
     /// more $FILE_NAME (in its base record, or in an extension record once that is full), the
-    /// directory an index entry for it, and the record's link count goes up; all of it is one
+    /// directory an index entry for it, and the record's link count (the number of its
+    /// $FILE_NAMEs, DOS names included) goes up; all of it is one
     /// change, so a failure (typically noSpace) leaves the file and the directory as they were.
     /// Directories can't be linked (notPermitted, EPERM), nor system files or files already
     /// deleted; a file holds at most `maximumLinkCount` names (tooManyLinks, EMLINK).
@@ -660,7 +711,9 @@ extension NTFSVolume {
         guard dir.isDirectory else { throw NTFSError.notDirectory }
         try checkCanAddEntries(dir)
         if (try? lookup(dir, name: name)) != nil { throw NTFSError.exists }
-        guard names.filter({ $0.namespace != 2 }).count < Self.maximumLinkCount, f.linkCount < UInt16(Self.maximumLinkCount) else {
+        // The limit is on links as Windows counts them: the names that are not DOS names. (The
+        // header count is one higher for a file with a DOS name.)
+        guard names.filter({ $0.namespace != 2 }).count < Self.maximumLinkCount, names.count < Int(UInt16.max) else {
             throw NTFSError.tooManyLinks
         }
         try beginWriting()
@@ -683,11 +736,11 @@ extension NTFSVolume {
         let size = AttrEncode.resident(type: .fileName, value: fn.encoded(), indexed: true, instance: 0).count
 
         try undoable {
-            /// The file's records with the link count raised, as they are now.
+            /// The file's records as they are now, with the link count the new name makes.
             func records() throws -> FileRecords {
                 var rs = try loadRecords(record)
                 var ed = rs.eds[record]!
-                ed.b.put16(0x12, ed.b.u16(0x12) + 1)
+                ed.b.put16(0x12, nameCount(rs) &+ 1)
                 rs.eds[record] = ed
                 return rs
             }
@@ -708,7 +761,7 @@ extension NTFSVolume {
             try indexInsert(dir: dirRecord, reference: f.reference, fileName: fn)
         }
         try touch(dirRecord, modified: now)
-        try patchStandardInfo(record) { v in v.put64(0x10, now) }
+        try patchStandardInfo(record, unordered: true) { v in v.put64(0x10, now) }
         return try file(record)
     }
 
@@ -730,7 +783,6 @@ extension NTFSVolume {
         }
         let f = try file(e.record)
         if f.record < MFTRef.firstUser { throw NTFSError.readOnly("system file") }
-        try beginWriting()
         let dst = try file(toDir)
         guard dst.isDirectory else { throw NTFSError.notDirectory }
         if toDir != fromDir { try checkCanAddEntries(dst) }
@@ -747,7 +799,9 @@ extension NTFSVolume {
             }
         }
 
-        var target: DirEntry?
+        var tf: NTFSFile?
+        var targetGone: [FileNameAttr] = []
+        var ontoOwnAlias = false
         let found = try? lookup(dst, name: targetName ?? newName, record: targetExpect.map(MFTRef.record))
         if let x = targetExpect, let t = found,
            MFTRef.record(x) != t.record || MFTRef.sequence(x) != MFTRef.sequence(t.reference) {
@@ -763,6 +817,8 @@ extension NTFSVolume {
                 guard replace else { throw NTFSError.exists }
                 return
             }
+            // A name renamed to its own 8.3 alias: the alias makes way for the new name.
+            ontoOwnAlias = existing.viaAlias
         } else if let existing = found {
             guard replace else { throw NTFSError.exists }
             let t = try file(existing.record)
@@ -771,18 +827,25 @@ extension NTFSVolume {
             if tDir != fDir { throw tDir ? NTFSError.isDirectory : NTFSError.notDirectory }
             if t.isDirectory, !(try list(t)).isEmpty { throw NTFSError.notEmpty }
             if t.record < MFTRef.firstUser { throw NTFSError.readOnly("system file") }
+            targetGone = try namesToRemove(t, entry: existing, in: dst)
             if t.attribute(.reparsePoint) != nil {
                 // As in `remove`: only a placeholder's last name is refused.
-                let going = namesToRemove(t, entry: existing)
-                let stays = t.fileNames.contains { n in n.namespace != 2 && !going.contains(where: { $0.name == n.name && $0.parentRecord == n.parentRecord }) }
+                let stays = t.fileNames.contains { n in n.namespace != 2 && !targetGone.contains(where: { $0.name == n.name && $0.parentRecord == n.parentRecord }) }
                 if !stays {
                     do { try checkRemovableReparse(t) } catch { throw NTFSError.unsupported("replacing a Windows placeholder") }
                 }
             }
-            target = existing
+            tf = t
         }
 
-        let old = namesToRemove(f, entry: e)
+        var old = try namesToRemove(f, entry: e, in: src)
+        // (`namesToRemove` has held the alias against its index entry; with one Win32 name
+        // beside it, it is among the names to go already.)
+        if ontoOwnAlias, let dos = f.fileNames.first(where: { $0.namespace == 2 && $0.parentRecord == dst.record }),
+           !old.contains(where: { $0.namespace == 2 }) {
+            old.append(dos)
+        }
+        try beginWriting()
         // Make room for the new $FILE_NAME in the base record before anything is changed. When
         // that can't be had (a file with many hard links: names never leave the base record to
         // make room), the name goes to an extension record instead (`commitAddingName`).
@@ -819,29 +882,30 @@ extension NTFSVolume {
             }
             rs.eds[rec] = x
         }
+        // The names that stay plus the new one (a DOS alias dropped with its Win32 name is
+        // one name less, like any other).
         var ed = rs.eds[g.record]!
-        let links = Int(ed.b.u16(0x12)) - old.filter { $0.namespace != 2 }.count + 1
-        ed.b.put16(0x12, UInt16(max(1, links)))
+        ed.b.put16(0x12, nameCount(rs) &+ 1)
         rs.eds[g.record] = ed
         // Index changes. The replaced file only loses its index entries here; it is released
         // after the new entry is in place. The record switch and the index changes are one
         // undoable change: when any step fails (typically noSpace in a full directory or on a
         // full volume), the records, the indexes and the cluster and record bitmaps are put back
         // exactly as they were, so no name is lost.
-        var tf: NTFSFile?
-        var targetGone: [FileNameAttr] = []
-        if let t = target {
-            let x = try file(t.record)
-            tf = x
-            targetGone = namesToRemove(x, entry: t)
-        }
+        // On the disk (see `AlignedDevice`): the old entries go first (the file's and the
+        // replaced file's), then the record takes its new name, then the new entry goes in.
+        // Interrupted anywhere, every index entry matches a name of its record; a name may be
+        // left that no directory lists for the moment (harmless, see `CheckReport.leaks`).
         let cleanup = try undoable { () throws -> CommitCleanup in
-            // Running short of room here is noSpace, not the name's fault.
-            let cleanup = try commitAddingName(rs, fn, deferCleanup: true)
             for n in old { try indexRemove(dir: fromDir, reference: g.reference, name: n.name) }
             if let x = tf {
                 for n in targetGone { try indexRemove(dir: toDir, reference: x.reference, name: n.name) }
             }
+            // The records change their names only after every change of these directories still
+            // on its way to the disk (see `remove`).
+            dev.awaitGroups([fromDir, toDir])
+            // Running short of room here is noSpace, not the name's fault.
+            let cleanup = try commitAddingName(rs, fn, deferCleanup: true)
             try indexInsert(dir: toDir, reference: g.reference, fileName: fn)
             return cleanup
         }

@@ -79,7 +79,13 @@ scenarios += compressedScenarios   // Compressed.swift: writing NTFS-compressed 
 scenarios += wofScenarios   // WOF.swift: reading WOF-compressed files (compact /exe), the XPRESS and LZX decoders
 scenarios += review5Scenarios   // Review5.swift: links beside an 8.3 alias, placeholder names, sparse to compressed, runlists growing in the middle
 scenarios += writeAccessScenarios   // WriteAccess.swift: clearing the dirty flag of an interrupted session, only when safe
+scenarios += linkCountScenarios   // LinkCount.swift: the header link count counts DOS names, check rules against Windows volumes, the check's summary
+scenarios += checkRuleScenarios   // CheckRules.swift: states of Windows volumes the check must accept, and the damage beside them
+scenarios += review6Scenarios   // Review6.swift: leftovers of 1.0/1.1 (nameless record with count 1, files past $MFT's initialized size), links of an open deleted file, an alias beside two Win32 names
+scenarios += crashConsistencyScenarios   // CrashConsistency.swift: crash images of every operation must check clean
 if let code = robustnessChildMain() { exit(code) }   // a crash-isolated child operation
+if ProcessInfo.processInfo.environment["NTFSTEST_CRASH_PERF"] != nil { setvbuf(stdout, nil, _IOLBF, 0); exit(crashPerfMain()) }
+if let mode = ProcessInfo.processInfo.environment["NTFSTEST_CRASH"] { setvbuf(stdout, nil, _IOLBF, 0); exit(crashConsistencyMain(long: mode == "long")) }
 
 setvbuf(stdout, nil, _IOLBF, 0)   // keep order with the output of child processes
 let selected = Set(CommandLine.arguments.dropFirst())

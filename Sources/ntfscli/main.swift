@@ -49,6 +49,24 @@ do {
         print("clusters: \(vol.boot.totalClusters)  free: \(try vol.freeClusters())")
         print(String(format: "serial: %016llX", vol.boot.serial))
 
+    case "rec":   // rec <record number>…: raw description of MFT slots (read-only)
+        for a in args { if let n = UInt64(a) { print(vol.recordReport(n)) } }
+
+    case "report":   // read-only full check with every finding
+        let rep = try vol.checkReport()
+        print("dirty: \(vol.isDirty)  problems: \(rep.problems.count)  leaks: \(rep.leaks.count)  notes: \(rep.notes.count)  stale: \(rep.staleEntries.count)")
+        for p in rep.problems.prefix(300) { print("PROBLEM \(p)") }
+        for p in rep.leaks.prefix(100) { print("LEAK \(p)") }
+        for p in rep.notes.prefix(100) { print("NOTE \(p)") }
+
+    case "entries":   // entries <dir record> [name filter]: index entries with record/sequence
+        if let n = UInt64(args.first ?? "") {
+            let filter = args.count > 1 ? args[1] : nil
+            for e in try vol.list(dirRecord: n).entries where filter == nil || e.name.contains(filter!) {
+                print("\(e.name)  → record \(e.record) seq \(e.reference >> 48)")
+            }
+        }
+
     case "ls":
         let all = args.first == "-a"
         if all { args.removeFirst() }

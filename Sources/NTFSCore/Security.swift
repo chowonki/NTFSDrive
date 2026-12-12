@@ -294,7 +294,7 @@ extension NTFSVolume {
 
     /// $Secure's entries against each other ($SII, $SDH, $SDS and its mirror) and the security
     /// ids in use against $SII.
-    func securityProblems(usedIDs: [UInt64: UInt32]) -> [String] {
+    func securityProblems(usedIDs: [UInt64: UInt32], leaks: inout [String]) -> [String] {
         let headers: [SecurityHeader]
         do {
             guard let h = try securityIndex() else {
@@ -304,6 +304,8 @@ extension NTFSVolume {
         } catch { return ["$Secure: \(error)"] }
         var out: [String] = []
         var known = Set<UInt32>()
+        // (Volumes long in use hold tens of thousands of descriptors.)
+        let byID = Dictionary(headers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for (i, h) in headers.enumerated() {
             if i > 0, headers[i - 1].id >= h.id { out.append("$Secure:$SII out of order at id \(h.id)") }
             known.insert(h.id)
@@ -335,9 +337,16 @@ extension NTFSVolume {
                     if let p = prev, p >= (h.hash, h.id) { out.append("$Secure:$SDH out of order at id \(h.id)") }
                     prev = (h.hash, h.id)
                     ids.insert(h.id)
-                    if !headers.contains(h) { out.append("$Secure:$SDH id \(h.id) differs from $SII") }
+                    if byID[h.id] != h { out.append("$Secure:$SDH id \(h.id) differs from $SII") }
                 }
-                if ids != known { out.append("$Secure: $SDH and $SII list different ids") }
+                if !ids.isSubset(of: known) {
+                    out.append("$Secure: $SDH and $SII list different ids")
+                } else if ids != known {
+                    // Ids $SII has and $SDH (the lookup by hash) not yet: a descriptor added by an
+                    // interrupted session. Nothing is lost: at worst the same descriptor is stored
+                    // once more under a new id.
+                    leaks.append("$Secure: \(known.count - ids.count) ids in $SII but not in $SDH")
+                }
             }
         } catch { out.append("$Secure:$SDH: \(error)") }
         for (rec, id) in usedIDs.sorted(by: { $0.key < $1.key }) where !known.contains(id) {

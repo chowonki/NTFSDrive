@@ -211,17 +211,20 @@ extension NTFSVolume {
             } catch NTFSError.noSpace {
                 // Too big to stay in the base record: the list moves to clusters (its own
                 // runlist stays in the base record). Clusters it already has are reused.
+                // New clusters each time, so the list the base record names now stays intact
+                // until the base record names the new one (see `AlignedDevice`). Only when
+                // there are none left is the old list rewritten in place.
                 let cs = clusterSize
                 let clusters = (value.count + cs - 1) / cs
                 var runs: [Run]
-                if !oldListRuns.isEmpty, oldListAllocated >= UInt64(clusters * cs) {
-                    runs = oldListRuns
-                    reusedOldClusters = true
-                } else {
+                do {
                     runs = try allocateClusters(clusters)
                     var vcn: Int64 = 0
                     for i in runs.indices { runs[i].vcn = vcn; vcn += runs[i].length }
                     cleanup.newListClusters = runs
+                } catch NTFSError.noSpace where !oldListRuns.isEmpty && oldListAllocated >= UInt64(clusters * cs) {
+                    runs = oldListRuns
+                    reusedOldClusters = true
                 }
                 let total = runs.reduce(Int64(0)) { $0 + $1.length }
                 let attr = AttrEncode.nonResident(type: AttrType.attributeList.rawValue, name: [], runs: runs, lowestVCN: 0,
@@ -240,7 +243,10 @@ extension NTFSVolume {
         if !reusedOldClusters { cleanup.oldListClusters = oldListRuns }
         rs.eds[rs.base] = base
 
-        // Writes: list contents, extension records, then the base record.
+        // Writes, in an order that is safe at every point (see `AlignedDevice`): the list's
+        // contents (in clusters nothing refers to yet), the extension records that gain
+        // attributes (not yet listed: leftovers at worst), the base record with the new list,
+        // then the extension records that lose attributes (no longer listed by then).
         if let lw = listWrite {
             var at = 0
             for r in lw.runs {
@@ -249,13 +255,42 @@ extension NTFSVolume {
                 at += n
             }
         }
-        for n in live where rs.originals[n] != rs.eds[n]!.b { try writeRecord(rs.eds[n]!.record) }
+        let changed = live.filter { rs.originals[$0] != rs.eds[$0]!.b }
+        let late = changed.filter { n in rs.originals[n].map { Self.losesAttributes(from: $0, to: rs.eds[n]!.b) } ?? false }
+        for n in changed where !late.contains(n) { try writeRecord(rs.eds[n]!.record) }
         if rs.originals[rs.base] != base.b { try writeRecord(base.record) }
+        for n in late { try writeRecord(rs.eds[n]!.record) }
         for n in rs.extensions { rs.originals[n] = rs.eds[n]!.b }
         rs.originals[rs.base] = base.b
         rs.newRecords.removeAll()
         if !deferCleanup { try finishCommit(cleanup) }
         return cleanup
+    }
+
+    /// Whether an extension record only loses attributes (or fragments of them shrink) from
+    /// `old` to `new`: then it is written after the base record stops listing what it loses.
+    /// A record that gains anything is written before the base record lists it.
+    static func losesAttributes(from old: [UInt8], to new: [UInt8]) -> Bool {
+        func headers(_ b: [UInt8]) -> [String: (nonResident: Bool, highest: Int64)] {
+            var out: [String: (Bool, Int64)] = [:]
+            let ed = RecordEditor(MFTRecord(number: 0, bytes: b))
+            for h in ed.attributeHeaders() {
+                let highest = h.nonResident && h.offset + 0x20 <= b.count ? Int64(bitPattern: b.u64(h.offset + 0x18)) : 0
+                out["\(h.type)/\(h.name)/\(h.lowestVCN)/\(h.instance)"] = (h.nonResident, highest)
+            }
+            return out
+        }
+        let a = headers(old), b = headers(new)
+        var loses = false
+        for (k, x) in a {
+            guard let y = b[k] else { loses = true; continue }
+            if x.nonResident && y.nonResident {
+                if y.highest > x.highest { return false }
+                if y.highest < x.highest { loses = true }
+            }
+        }
+        if b.keys.contains(where: { a[$0] == nil }) { return false }
+        return loses
     }
 
     /// Frees what a committed change made unused.
@@ -353,6 +388,13 @@ extension NTFSVolume {
             return runs.count
         }
         let fresh = RecordEditor(MFTRecord(number: 0, bytes: emptyRecord(0, sequence: 1, inUse: true)))
+        /// The bytes of the fragment with `instance` in record `n` as it was read.
+        func unchangedFragment(_ n: UInt64, instance: UInt16) -> [UInt8]? {
+            guard let orig = rs.originals[n] else { return nil }
+            let ed = RecordEditor(MFTRecord(number: n, bytes: orig))
+            guard let h = ed.attributeHeaders().first(where: { $0.instance == instance && $0.type == a.type && $0.name == a.name }) else { return nil }
+            return Array(orig[h.offset..<h.offset + Int(orig.u32(h.offset + 4))])
+        }
         // $MFT's own fragments stay where they are: its extension records must lie in the part
         // of the table the runs in record 0 map.
         let repack = baseNo != MFTRef.mft
@@ -365,6 +407,7 @@ extension NTFSVolume {
             var placeholders = 0
             var i = 0
             while i < slots.count {
+                let slotsBefore = slots
                 var s = slots[i]
                 let rec: UInt64
                 if let r = s.record { rec = r } else {
@@ -432,6 +475,19 @@ extension NTFSVolume {
                     instance: s.instance ?? ed.nextInstance(), flags: a.flags,
                     compressedSize: longHeader ? (first ? allocatedBytes : 0) : nil,
                     compressionUnit: longHeader ? a.compressionUnit : 0)
+                if repack, rec != baseNo, !rs.newRecords.contains(rec), let inst = s.instance,
+                   unchangedFragment(rec, instance: inst) != attr {
+                    // A fragment that changes in an extension record goes to a new extension record
+                    // instead (copy-on-write): the list and the first fragment's sizes, which must
+                    // agree with every fragment's runs, change in the base record (or in the record
+                    // holding the first fragment), never in the same write as this record. In a
+                    // new record it is not listed until the one write of the base record that
+                    // names it, and the record it leaves is freed (or loses it) after that write.
+                    slots = slotsBefore
+                    slots[i].record = nil
+                    slots[i].instance = nil
+                    continue
+                }
                 try ed.insert(attr)
                 rs.eds[rec] = ed
                 s.record = rec

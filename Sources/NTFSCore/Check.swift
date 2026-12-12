@@ -4,6 +4,22 @@ import Foundation
 /// attribute lists vs. extension records and runlist fragments,
 /// $MFT bitmap vs. in-use records, directory indexes vs. $FILE_NAME attributes, link counts,
 /// security ids vs. $Secure.
+///
+/// Every rule here is one that volumes formatted and long used by Windows keep (a finding
+/// refuses "쓰기 다시 허용"), so each is held against what Windows, ntfs-3g and Linux ntfs3
+/// write and accept:
+///  - the link count in a record header is the number of the file's $FILE_NAME attributes,
+///    DOS (8.3) names included (ntfs3 compares exactly that; ntfs-3g counts per name);
+///  - a directory index has one entry per $FILE_NAME, the DOS ones too;
+///  - $MFT's records 16…23 are kept for its own extension records: their bitmap bits are
+///    set while the records are free; records past $MFT's initialized size were never written;
+///  - attribute list entries are sorted by type, name and lowest VCN only;
+///  - a single-fragment attribute may carry 0 as its highest VCN (old NT versions);
+///  - a DOS name pairs with a Win32 name in the same directory, and other Win32 names may
+///    stand beside them (ntfs-3g with windows_names makes hard links that way);
+///  - $MFTMirr may differ from $MFT in the $LogFile sequence number of a record;
+///  - a cluster listed in $BadClus:$Bad may still be mapped by one other record (the writer
+///    keeps such clusters marked used and never hands them out, see `freeClusters`).
 extension NTFSVolume {
     /// Attributes in a record must be sorted by type, then name (NTFS collation; other drivers
     /// stop looking at the first attribute that sorts after the one they want), and their
@@ -38,6 +54,7 @@ extension NTFSVolume {
         var problems: [String] = []
         // Space or records that nothing uses but that are still marked used: see `CheckReport`.
         var leaks: [String] = []
+        var notes: [String] = []
         let total = Int(boot.totalClusters)
         // One bit per cluster for "some record owns it" (128 MB for 4 TB of 4 KB clusters). Which
         // records own a cluster is looked up again only for the few clusters found wrong.
@@ -46,13 +63,19 @@ extension NTFSVolume {
         var doubledCount = 0
         // Records past what the runlist maps (a damaged size) would only read as zeros.
         let records = Int(min(mftData.dataSize, mappedBytes(mftData))) / recordSize
+        // Windows extends $MFT ahead of use: the records past its initialized size have never
+        // been written (whatever the clusters held before is still there) and are all free.
+        let initialized = Int(min(mftData.dataSize, mftData.initializedSize, mappedBytes(mftData))) / recordSize
+        if !mftSizesValid { problems.append("$MFT has invalid record boundaries") }
         guard let mftBm = try file(MFTRef.mft).attribute(.bitmap) else { return CheckReport(problems: ["$MFT has no bitmap"], leaks: []) }
+        // Count ordinary owners first. $BadClus:$Bad reserves space and may overlap one
+        // ordinary owner, but must never hide a collision between two ordinary owners.
+        var badRuns: [Run]?
         // What a directory entry's copies should say: record → modification time, data size.
         var current: [UInt64: (modified: UInt64, size: UInt64?)] = [:]
         var stale = Set<UInt64>()
         let mftBits = try read(mftBm, offset: 0, count: Int(min(mftBm.size, UInt64((records + 7) / 8))))
         var names: [UInt64: [FileNameAttr]] = [:]
-        var linkCounts: [UInt64: Int] = [:]
         var sequences: [UInt64: UInt16] = [:]
         var directories: [NTFSFile] = []
         var extensionOf: [UInt64: UInt64] = [:]      // in-use extension record → its base record
@@ -62,11 +85,27 @@ extension NTFSVolume {
 
         for n in 0..<records {
             let bit = n / 8 < mftBits.count && mftBits[n / 8] & (1 << (n % 8)) != 0
+            if n >= initialized {
+                guard bit else { continue }
+                // NTFS Drive 1.0 and 1.1 handed such records out without raising the
+                // initialized size: a record of that kind (in use, carrying its own number) is
+                // a file, read as one (`readRecord`) and checked like any other. Windows does
+                // not see it until the initialized size covers it, which the first change and
+                // `restoreWriteAccess` put right (`repairMFTInitializedSize`). Anything else
+                // marked used there is damage.
+                guard (try? readRecord(UInt64(n))) != nil else {
+                    problems.append("record \(n): marked used but beyond the initialized part of $MFT")
+                    continue
+                }
+                notes.append("record \(n): in use beyond the initialized part of $MFT (left by NTFS Drive 1.0/1.1; the initialized size is raised with the next change)")
+            }
             guard let r = try? readRecord(UInt64(n)) else {
                 if bit && n >= MFTRef.firstUser { problems.append("record \(n) marked used but unreadable") }
                 continue
             }
-            if r.inUse != bit && n >= 16 {
+            // Records 16…23 are reserved for $MFT's own extension records: Windows keeps their
+            // bits set whether they are in use or not.
+            if r.inUse != bit && n >= 16 && (r.inUse || n >= MFTRef.firstUser) {
                 // A free record whose bit is set is only a record that can't be handed out; an
                 // in-use record without its bit would be handed out again.
                 let text = "record \(n): in-use \(r.inUse) but MFT bitmap \(bit)"
@@ -78,17 +117,17 @@ extension NTFSVolume {
             let f: NTFSFile
             do { f = try file(UInt64(n)) } catch { problems.append("record \(n): \(error)"); continue }
             if f.hasAttributeList {
-                problems += attributeListProblems(UInt64(n))
+                problems += attributeListProblems(UInt64(n), leaks: &leaks)
                 for e in f.extensionRecords { listed[e] = UInt64(n) }
             }
             for a in f.attributes where a.nonResident { problems += fragmentProblems(UInt64(n), a) }
             for a in f.attributes where a.nonResident {
-                for run in a.runs {
+                let badStream = a.isBadClusterStream
+                if badStream { badRuns = a.runs }
+                for run in a.runs where !badStream {
                     // file() has checked that runs stay inside the volume.
                     guard let lcn = run.lcn else { continue }
                     owned.insert(Int(lcn), count: Int(run.length)) { c in
-                        // $BadClus maps bad clusters on top of their former owners.
-                        guard n != 8 else { return }
                         doubledCount += 1
                         if doubled.count < 20 { doubled.append(c) }
                     }
@@ -144,47 +183,99 @@ extension NTFSVolume {
                     }
                 }
                 // ($BadClus:$Bad is one big hole without the flag, as Windows formats it.)
-                if n != 8, a.flags & 0x80FF == 0, a.runs.contains(where: { $0.lcn == nil }) {
+                if !badStream, a.flags & 0x80FF == 0, a.runs.contains(where: { $0.lcn == nil }) {
                     problems.append("record \(n) attr 0x\(String(a.type, radix: 16)): holes in an attribute that is not sparse")
                 }
             }
-            names[UInt64(n)] = f.fileNames
+            let parsed = f.fileNames
+            names[UInt64(n)] = parsed
             if n >= MFTRef.firstUser, let si = f.standardInfo, si.count >= 0x10 {
                 current[UInt64(n)] = (si.u64(8), f.isDirectory ? nil : f.data?.size)
             }
             if let si = f.standardInfo, si.count >= 0x38, si.u32(0x34) != 0 { securityIDs[UInt64(n)] = si.u32(0x34) }
             if let tag = reparseTagOf(f) { reparseTags[f.reference] = tag }
-            linkCounts[UInt64(n)] = Int(f.linkCount)
             sequences[UInt64(n)] = f.sequence
             if f.isDirectory { directories.append(f) }
-            let longNames = f.fileNames.filter { $0.namespace != 2 }.count
-            if n >= MFTRef.firstUser && f.fileNames.isEmpty {
+            // Links as user space counts them; the header counts every $FILE_NAME.
+            let longNames = parsed.filter { $0.namespace != 2 }.count
+            let allNames = f.attributes.filter { $0.type == AttrType.fileName.rawValue }.count
+            // fileNames skips values it cannot decode. Such names still count in the
+            // header, but must not disappear from both sides of the index check.
+            if allNames != parsed.count || parsed.contains(where: { $0.name.isEmpty || $0.namespace > 3 }) {
+                problems.append("record \(n): malformed $FILE_NAME")
+            }
+            if n >= MFTRef.firstUser && allNames == 0 {
                 // A file deleted while it was still open keeps its record and clusters without
                 // a name (link count 0) until it is closed; when the session is interrupted it
                 // stays like that. Nothing refers to it and its space stays marked used.
-                let text = "record \(n): in use but has no name (orphaned)"
-                if f.linkCount == 0 { leaks.append(text) } else { problems.append(text) }
+                // The same record with link count 1 is what is left of a file whose count was
+                // one too high (see below) when its last name went: NTFS Drive 1.0 and 1.1
+                // left it when a file with a DOS name was deleted (or replaced by a rename)
+                // while open, and a driver that frees a record only at count 0 (ntfs-3g) leaves
+                // it when it deletes a file those versions had renamed. A higher count on a
+                // record without names is nothing any of them leaves.
+                if f.linkCount <= 1 {
+                    leaks.append("record \(n): in use but has no name (orphaned)" + (f.linkCount == 0 ? "" : ", link count \(f.linkCount)"))
+                } else {
+                    problems.append("record \(n): in use but has no name (orphaned), link count \(f.linkCount)")
+                }
+            } else if n >= MFTRef.firstUser && allNames != Int(f.linkCount) {
+                // The header's link count is the number of $FILE_NAME attributes, the DOS (8.3)
+                // names included: a file with a Win32 name and a separate DOS name has 2.
+                let text = "record \(n): link count \(f.linkCount), \(allNames) names"
+                // A count too low lets another driver free the record under names that are
+                // left. A count one too high frees nothing early: at worst the record stays
+                // behind, nameless, when another driver removes its last name (ntfs3 calls it a
+                // minor error and corrects it when it reads the record). NTFS Drive 1.0 and
+                // 1.1 left exactly that whenever a DOS name went with its Win32 name and the
+                // file lived on: renamed or moved by its long name, or that name removed or
+                // replaced while a hard link stayed. Only a count exactly one too high is
+                // taken that way.
+                if Int(f.linkCount) == allNames + 1 {
+                    leaks.append(text + " (one too many; the record would only outlive its names)")
+                } else {
+                    problems.append(text)
+                }
             }
-            if n >= MFTRef.firstUser && longNames != Int(f.linkCount) {
-                problems.append("record \(n): link count \(f.linkCount), \(longNames) names")
-            }
-            // Hard links: at most 1024 names, none for directories, and a DOS (8.3) alias pairs
-            // with exactly one Win32 name in the same directory.
+            // Hard links: at most 1024, none for directories, at most one DOS (8.3) name, and
+            // that one beside a Win32 name in the same directory.
             if n >= MFTRef.firstUser {
                 if longNames > Self.maximumLinkCount { problems.append("record \(n): \(longNames) names (over the limit)") }
                 if f.isDirectory && longNames > 1 { problems.append("record \(n): directory with \(longNames) names") }
-                let aliases = f.fileNames.filter { $0.namespace == 2 }
+                let aliases = parsed.filter { $0.namespace == 2 }
                 if aliases.count > 1 { problems.append("record \(n): \(aliases.count) DOS names") }
-                for alias in aliases
-                where f.fileNames.filter({ $0.namespace == 1 && $0.parentRecord == alias.parentRecord }).count != 1 {
-                    problems.append("record \(n): DOS name \"\(alias.nameString)\" without exactly one Win32 name beside it")
+                for alias in aliases {
+                    let partners = parsed.filter({ $0.namespace == 1 && $0.parentRecord == alias.parentRecord }).count
+                    if partners == 0 {
+                        problems.append("record \(n): DOS name \"\(alias.nameString)\" without a Win32 name beside it")
+                    } else if partners > 1 {
+                        // Hard links in the Win32 namespace next to the pair (ntfs-3g makes
+                        // them): legal, the alias then goes with the last Win32 name there.
+                        notes.append("record \(n): DOS name \"\(alias.nameString)\" beside \(partners) Win32 names")
+                    }
                 }
             }
         }
 
-        // Every extension record must be named by its base record's attribute list.
+        if !directories.contains(where: { $0.record == MFTRef.root }) {
+            problems.append("record \(MFTRef.root): missing or unreadable root directory")
+        }
+
+        // Every extension record must be named by its base record's attribute list. One that
+        // isn't is read by nobody (attributes are found through the list): a record that can't
+        // be handed out, what an interrupted session leaves between writing a new extension
+        // record and the list naming it, or between unlisting one and freeing it. Its clusters
+        // count for nobody here; those it took are still marked used.
         for (e, b) in extensionOf.sorted(by: { $0.key < $1.key }) where listed[e] != b {
-            problems.append("record \(e): extension record of \(b) not in its attribute list")
+            leaks.append("record \(e): extension record of \(b) not in its attribute list")
+        }
+
+        if let badRuns {
+            for run in badRuns {
+                if let lcn = run.lcn { owned.insert(Int(lcn), count: Int(run.length)) { _ in } }
+            }
+        } else {
+            problems.append("record 8: missing or unreadable $BadClus:$Bad")
         }
 
         // Cluster bitmap, compared a chunk at a time (the cached copy is used if there is one).
@@ -226,6 +317,8 @@ extension NTFSVolume {
         // Every index entry must match a $FILE_NAME of the record it points to, and vice versa.
         var indexed: [UInt64: Int] = [:]
         for d in directories {
+          // One directory that can't be read is a finding; the others are still checked.
+          do {
             let info = try indexInfo(d)
             var seen = Set<Int64>()
             var prev: [UInt16]?
@@ -242,20 +335,31 @@ extension NTFSVolume {
                     if let s = e.subnode {
                         guard seen.insert(s).inserted else { problems.append("dir \(d.record): index loop"); return }
                         try walk(try readIndexBlock(info, vcn: s).entries, depth: depth + 1, leafDepth: &leafDepth)
-                    } else if e.isLast || true {
+                    } else {
                         if !entries.contains(where: { $0.hasSubnode }) {
                             if let l = leafDepth, l != depth { problems.append("dir \(d.record): leaves at depths \(l) and \(depth)") }
                             leafDepth = depth
                         }
                     }
-                    guard !e.isLast, let fn = FileNameAttr(e.key) else { continue }
+                    guard !e.isLast else { continue }
+                    guard let fn = FileNameAttr(e.key), !fn.name.isEmpty, fn.namespace <= 3 else {
+                        problems.append("dir \(d.record): malformed $FILE_NAME in index for record \(MFTRef.record(e.reference))")
+                        continue
+                    }
                     if let p = prev, compareNames(p, fn.name) >= 0 {
                         problems.append("dir \(d.record): \"\(fn.nameString)\" out of order")
                     }
                     prev = fn.name
                     let rec = MFTRef.record(e.reference)
                     guard let ns = names[rec] else { problems.append("dir \(d.record): \"\(fn.nameString)\" → free record \(rec)"); continue }
-                    if !ns.contains(where: { $0.name == fn.name && $0.parentRecord == d.record }) {
+                    if let stored = ns.first(where: { $0.name == fn.name && $0.parentRecord == d.record }) {
+                        // An alias and its Win32 partner have different removal rules.
+                        // Ordinary names without an alias use the namespace in the record.
+                        if stored.namespace != fn.namespace &&
+                            (fn.namespace == 2 || ns.contains(where: { $0.namespace == 2 && $0.parentRecord == d.record })) {
+                            problems.append("dir \(d.record): \"\(fn.nameString)\" has namespace \(fn.namespace) in index, \(stored.namespace) in record \(rec)")
+                        }
+                    } else {
                         problems.append("dir \(d.record): \"\(fn.nameString)\" not a name of record \(rec)")
                     }
                     // A hard link's entry must name the file that is there now, not an earlier
@@ -281,31 +385,59 @@ extension NTFSVolume {
                 for i in 0..<blocks {
                     let marked = i >> 3 < bits.count && bits[i >> 3] & (1 << (i & 7)) != 0
                     if marked != seen.contains(Int64(i) * per) {
-                        problems.append("dir \(d.record): index block \(i) bitmap \(marked), used \(!marked)")
+                        let text = "dir \(d.record): index block \(i) bitmap \(marked), used \(!marked)"
+                        // A block marked used that the tree doesn't reach is only a block that
+                        // can't be handed out (the ordered write-back marks a new block before
+                        // linking it, and unlinks one before giving it back); a block in use
+                        // but free in the bitmap would be handed out again.
+                        if marked { leaks.append(text) } else { problems.append(text) }
                     }
                 }
             }
+          } catch {
+            problems.append("dir \(d.record): \(error)")
+          }
         }
         // Security ids must name $Secure entries, and $Secure must be consistent.
-        problems += securityProblems(usedIDs: securityIDs)
+        problems += securityProblems(usedIDs: securityIDs, leaks: &leaks)
         // Reparse points must be listed in $Extend\$Reparse:$R, and only they.
-        problems += reparseIndexProblems(files: reparseTags)
+        problems += reparseIndexProblems(files: reparseTags, leaks: &leaks)
 
         for (rec, ns) in names where rec >= MFTRef.firstUser || rec == MFTRef.root {
             let expected = rec == MFTRef.root ? 1 : ns.count
-            if indexed[rec, default: 0] != expected {
-                problems.append("record \(rec): \(ns.count) names, \(indexed[rec, default: 0]) index entries")
+            let found = indexed[rec, default: 0]
+            if found != expected {
+                let text = "record \(rec): \(ns.count) names, \(found) index entries"
+                // Fewer entries than names (every entry that is there matching a name, which
+                // the walk above holds as a problem otherwise): a name no directory lists. The
+                // file is unreachable by that name but intact, its link count counts the name,
+                // so the record is never freed while it is referenced. This is what an
+                // interrupted session leaves between writing a record and the index entry
+                // naming it (or between removing an entry and freeing its record); chkdsk puts
+                // such a file back into the directory its name gives (or into found.000).
+                if found < expected {
+                    leaks.append(text + " (a name no directory lists)")
+                } else {
+                    problems.append(text)
+                }
             }
         }
-        problems += mirrorProblems()
-        return CheckReport(problems: problems, leaks: leaks, staleEntries: stale.sorted())
+        let mirror = mirrorProblems()
+        problems += mirror.problems
+        leaks += mirror.stale.map { "record \($0): $MFTMirr copy is out of date" }
+        return CheckReport(problems: problems, leaks: leaks, staleEntries: stale.sorted(), notes: notes, staleMirror: mirror.stale)
     }
 
     /// $MFTMirr holds a copy of the first records of $MFT (what a repair starts from when $MFT's
     /// own start is unreadable): the used part of each copy must equal the record.
-    private func mirrorProblems() -> [String] {
-        guard let mirror = try? file(MFTRef.mftMirr), let d = mirror.data, d.nonResident else { return ["$MFTMirr has no data"] }
+    /// A copy that is a readable record but differs from $MFT's (`stale`) is what an
+    /// interrupted session leaves between writing a record and its copy (the two can't be
+    /// written as one): $MFT's record is the one that counts, and `restoreWriteAccess`
+    /// rewrites the copy. A copy that can't be read is damage.
+    private func mirrorProblems() -> (problems: [String], stale: [UInt64]) {
+        guard let mirror = try? file(MFTRef.mftMirr), let d = mirror.data, d.nonResident else { return (["$MFTMirr has no data"], []) }
         var out: [String] = []
+        var stale: [UInt64] = []
         for n in 0..<min(4, Int(d.dataSize) / recordSize) {
             let at = UInt64(n * recordSize)
             guard var a = try? readNonResident(mftData, offset: at, count: recordSize),
@@ -314,9 +446,11 @@ extension NTFSVolume {
                 out.append("record \(n): $MFT or its copy in $MFTMirr is unreadable")
                 continue
             }
-            // The update sequence number is rewritten on every write and may differ.
+            // The update sequence number is rewritten on every write and may differ; so may
+            // the $LogFile sequence number (a position in the journal, not structure).
             let usa = Int(a.u16(4))
             if usa + 2 <= recordSize, Int(b.u16(4)) == usa { a.put16(usa, 0); b.put16(usa, 0) }
+            a.put64(8, 0); b.put64(8, 0)
             let used = min(recordSize, max(0x30, Int(a.u32(0x18))))
             if a[0..<used] == b[0..<used] { continue }
             // $Volume's two copies are written one after the other, so an interruption between
@@ -324,9 +458,34 @@ extension NTFSVolume {
             // $MFT's copy is the one that counts, and the next write of the flag (also the one
             // that clears it) brings them together again.
             if n == MFTRef.volume, Self.clearingDirtyFlag(a, used: used) == Self.clearingDirtyFlag(b, used: used) { continue }
-            out.append("record \(n): $MFTMirr differs from $MFT")
+            // An interruption between writing $MFT's copy and $MFTMirr's leaves an older state
+            // of the record in the mirror; a write of NTFS Drive changes only some attributes
+            // of these records (the mapping of $MFT's $DATA and $BITMAP, the volume
+            // label), so the copies may differ there and nowhere else.
+            if Self.olderStateOfSameRecord(n, a, b) {
+                stale.append(UInt64(n))
+            } else {
+                out.append("record \(n): $MFTMirr differs from $MFT")
+            }
         }
-        return out
+        return (out, stale)
+    }
+
+    /// Whether `b` ($MFTMirr's copy of record `n`) can be an earlier state of `a` ($MFT's)
+    /// as an interrupted write of NTFS Drive leaves it: the same header (but for the bytes in
+    /// use and the next attribute instance), every attribute readable, and differences only in
+    /// the attributes such a write changes.
+    private static func olderStateOfSameRecord(_ n: Int, _ a: [UInt8], _ b: [UInt8]) -> Bool {
+        let ra = MFTRecord(number: UInt64(n), bytes: a), rb = MFTRecord(number: UInt64(n), bytes: b)
+        guard ra.isValid, rb.isValid, ra.inUse, rb.inUse else { return false }
+        for i in 0..<0x30 where !(0x18..<0x1C).contains(i) && !(0x28..<0x2A).contains(i) && a[i] != b[i] { return false }
+        let changing: Set<UInt32> = n == MFTRef.mft ? [0x80, 0xB0]
+            : n == MFTRef.volume ? [0x60] : []
+        guard let xa = try? ra.attributes(), let xb = try? rb.attributes() else { return false }
+        func fixed(_ r: [UInt8], _ x: [AttrRecord]) -> [[UInt8]] {
+            x.filter { !changing.contains($0.type) }.map { Array(r[$0.offset..<$0.offset + $0.length]) }
+        }
+        return fixed(a, xa) == fixed(b, xb)
     }
 
     /// The used part of a $Volume record with the dirty flag of $VOLUME_INFORMATION cleared
@@ -345,7 +504,7 @@ extension NTFSVolume {
     /// A base record's $ATTRIBUTE_LIST against the records it names: every entry points at an
     /// attribute of an extension record of this file (or of the base record), every attribute
     /// of those records has an entry, and the entries are sorted.
-    private func attributeListProblems(_ n: UInt64) -> [String] {
+    private func attributeListProblems(_ n: UInt64, leaks: inout [String]) -> [String] {
         var out: [String] = []
         guard let base = try? readRecord(n) else { return ["record \(n): unreadable"] }
         let list: (entries: [AttrListEntry], complete: Bool)
@@ -355,7 +514,14 @@ extension NTFSVolume {
         } catch { return ["record \(n): attribute list: \(error)"] }
         if !list.complete { out.append("record \(n): damaged attribute list entry") }
         let entries = list.entries
-        for i in entries.indices.dropFirst() where attrListPrecedes(entries[i], entries[i - 1]) {
+        // Sorted by type, name and lowest VCN (what lookups rely on). Entries equal in all three
+        // (a file's $FILE_NAMEs) stand in any order: Windows keeps them as they were added.
+        func precedes(_ x: AttrListEntry, _ y: AttrListEntry) -> Bool {
+            if x.type != y.type { return x.type < y.type }
+            if x.name != y.name { return compareNames(x.name, y.name) < 0 && AttrCollation.compare(x.name, y.name) < 0 }
+            return x.lowestVCN < y.lowestVCN
+        }
+        for i in entries.indices.dropFirst() where precedes(entries[i], entries[i - 1]) {
             out.append("record \(n): attribute list not sorted at entry \(i)")
             break
         }
@@ -382,7 +548,13 @@ extension NTFSVolume {
                 let k = key(h.type, h.name, h.lowestVCN, rec, h.instance)
                 present.insert(k)
                 if !listedKeys.contains(k) {
-                    out.append("record \(n): attribute 0x\(String(h.type, radix: 16)) in record \(rec) missing from its attribute list")
+                    let text = "record \(n): attribute 0x\(String(h.type, radix: 16)) in record \(rec) missing from its attribute list"
+                    // In an extension record: an attribute nobody reads (attributes are found
+                    // through the list), as an interrupted session leaves it between writing it
+                    // there and listing it, or unlisting it and taking it out. Clusters it maps
+                    // are not counted for the file, and stay marked used. In the base record,
+                    // which carries the list, it is damage.
+                    if rec != n { leaks.append(text) } else { out.append(text) }
                 }
             }
         }
@@ -402,6 +574,10 @@ extension NTFSVolume {
         if a.allocatedSize == 0 && a.runs.isEmpty { return [] }
         var out: [String] = []
         if first.lowestVCN != 0 { out.append("\(what): first fragment starts at VCN \(first.lowestVCN)") }
+        // An attribute in one piece may have 0 as its highest VCN whatever its length (old NT
+        // versions left it unset; the Linux drivers read 0 as "a single fragment"). Its runs
+        // are still held against the allocated size by the caller.
+        if frags.count == 1, first.lowestVCN == 0, first.highestVCN == 0 { return out }
         for (i, f) in frags.enumerated() {
             let covered = f.runs.reduce(Int64(0)) { $0 + $1.length }
             // Wrapping arithmetic: the VCNs come from disk and may be anything.
@@ -448,11 +624,12 @@ public struct CheckReport: Sendable {
     /// but free in $Bitmap, an index entry without its file, a wrong link count …). Writing to
     /// such a volume can destroy data.
     public var problems: [String]
-    /// Harmless leftovers: clusters or MFT records marked used that nothing uses, and files
-    /// that were deleted while open and never released (no name, link count 0). They only
-    /// keep space from being used until chkdsk reclaims it; every structure still agrees with
-    /// the others in the direction that matters (nothing in use is marked free), so they do
-    /// not make writing unsafe.
+    /// Harmless leftovers: clusters or MFT records marked used that nothing uses, files
+    /// that were deleted while open and never released (no name, link count 0), files
+    /// whose link count is one more than their names (the record would at worst stay behind
+    /// when its last name goes) and what is left of those when it went (no name, link count 1). They only keep space from being used until chkdsk reclaims
+    /// it; every structure still agrees with the others in the direction that matters (nothing
+    /// in use is marked free or about to be freed), so they do not make writing unsafe.
     public var leaks: [String]
     /// Files (record numbers) with a directory entry whose copy of the size or modification
     /// time differs from the file's record. The record is what counts, and nothing is unsafe
@@ -462,8 +639,62 @@ public struct CheckReport: Sendable {
     /// Windows leaves the other names of a hard-linked file like this itself.
     /// `restoreWriteAccess` brings them up to date.
     public var staleEntries: [UInt64] = []
+    /// Things worth knowing that are neither damage nor a leak: states the format allows and
+    /// other drivers write, which Windows itself does not produce, and files NTFS Drive 1.0
+    /// and 1.1 created past $MFT's initialized size (intact and read like any other;
+    /// `restoreWriteAccess` and the first change raise the initialized size over them).
+    public var notes: [String] = []
+    /// Records (of the first four) whose copy in $MFTMirr is an older state of the record: what
+    /// an interrupted session leaves between the two writes. `restoreWriteAccess` rewrites them.
+    public var staleMirror: [UInt64] = []
 
     public var isClean: Bool { problems.isEmpty }
+
+    /// What kind of finding a line is: the line without what differs from one file to the
+    /// next. Decimal numbers become "N" and quoted names "…"; hexadecimal values (attribute
+    /// types, reparse tags) stay, since they tell kinds apart.
+    public static func kind(of line: String) -> String {
+        var out = ""
+        let c = Array(line)
+        var i = 0
+        func isHex(_ ch: Character) -> Bool { ch.isASCII && ch.isHexDigit }
+        func isDigit(_ ch: Character) -> Bool { ch.isASCII && ch.isNumber }
+        while i < c.count {
+            if c[i] == "\"", let end = c[(i + 1)...].firstIndex(of: "\"") {
+                out += "\"…\""
+                i = end + 1
+            } else if c[i] == "0", i + 2 < c.count, c[i + 1] == "x", isHex(c[i + 2]) {
+                var j = i + 2
+                while j < c.count, isHex(c[j]) { j += 1 }
+                out += String(c[i..<j])
+                i = j
+            } else if isDigit(c[i]) {
+                while i < c.count, isDigit(c[i]) { i += 1 }
+                out += "N"
+            } else {
+                out.append(c[i])
+                i += 1
+            }
+        }
+        return out
+    }
+
+    /// Findings grouped by kind, the most frequent first (equally frequent ones in the order
+    /// they were found).
+    public static func kinds(_ lines: [String]) -> [(kind: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        var order: [String] = []
+        for l in lines {
+            let k = kind(of: l)
+            if counts[k] == nil { order.append(k) }
+            counts[k, default: 0] += 1
+        }
+        let first = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
+        return order.sorted { (counts[$0]!, -first[$0]!) > (counts[$1]!, -first[$1]!) }.map { ($0, counts[$0]!) }
+    }
+
+    /// The structural problems by kind.
+    public var problemKinds: [(kind: String, count: Int)] { Self.kinds(problems) }
 }
 
 /// One bit per cluster.

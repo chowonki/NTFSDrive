@@ -5,6 +5,29 @@ import Foundation
 /// borrows from a sibling, and $INDEX_ALLOCATION grows by doubling. The whole tree is rebuilt
 /// from the sorted entry list only for a directory's first index blocks, to make room in the
 /// record, or for a malformed tree.
+///
+/// On the disk a change goes copy-on-write (see `IndexBatch`): every node of a split, merge or
+/// borrow except the topmost one is written to a free block, then one write of the topmost
+/// node (a block, or the root in the directory's record) switches the tree over, then the
+/// blocks no longer used are freed. Interrupted anywhere, the directory lists every entry
+/// exactly once, the old way or the new way.
+
+/// A B-tree change of one directory index, put together before anything of it is written
+/// (`NTFSVolume.indexBatch`). The changing code reads its own changes back through it.
+struct IndexBatch {
+    let dir: UInt64
+    /// Final entries of every block the change writes.
+    var blocks: [Int64: [IndexEntry]] = [:]
+    /// The root's final entries, when it changes.
+    var root: [IndexEntry]?
+    /// Nodes in the order they were first written (nil = the root).
+    var order: [Int64?] = []
+    /// Blocks allocated by this change.
+    var fresh: Set<Int64> = []
+    /// Blocks the change no longer uses (freed once the change is written).
+    var frees: Set<Int64> = []
+}
+
 extension NTFSVolume {
     private static func endEntry(_ subnode: Int64?) -> IndexEntry {
         IndexEntry(reference: 0, flags: 2 | (subnode != nil ? 1 : 0), key: [], subnode: subnode)
@@ -18,13 +41,15 @@ extension NTFSVolume {
 
     // MARK: Encoding
 
-    private func encodeBlock(vcn: Int64, entries: [IndexEntry], blockSize: Int) -> [UInt8] {
+    /// `previousUSN`: the update sequence number of what the block's place holds now; the new
+    /// block gets the next one, so a write torn inside the block fails its fixups.
+    private func encodeBlock(vcn: Int64, entries: [IndexEntry], blockSize: Int, previousUSN: UInt16) -> [UInt8] {
         var b = [UInt8].zeros(blockSize)
         b.replaceSubrange(0..<4, with: Array("INDX".utf8))
         let usaCount = blockSize / 512 + 1
         b.put16(4, 0x28)
         b.put16(6, UInt16(usaCount))
-        b.put16(0x28, 1)
+        b.put16(0x28, previousUSN)
         b.put64(0x10, UInt64(bitPattern: vcn))
         let eo = blockEntriesOffset(blockSize)
         var p = eo
@@ -42,18 +67,55 @@ extension NTFSVolume {
         return b
     }
 
-    private func writeBlock(_ dir: UInt64, vcn: Int64, entries: [IndexEntry]) throws {
+    /// The update sequence number of what is stored at byte `offset` now (1 when it is not an
+    /// index block).
+    private func storedUSN(diskOffset: UInt64) -> UInt16 {
+        guard let b = try? dev.read(at: diskOffset, count: 512), Array(b[0..<4]) == Array("INDX".utf8) else { return 1 }
+        let ofs = Int(b.u16(4))
+        return ofs >= 0x28 && ofs + 2 <= b.count ? b.u16(ofs) : 1
+    }
+
+    private func storedUSN(_ info: IndexInfo, vcn: Int64) -> UInt16 {
+        guard let alloc = info.allocation,
+              let d = extents(alloc, offset: UInt64(vcn) * UInt64(info.vcnSize), count: 512).first?.disk else { return 1 }
+        return storedUSN(diskOffset: d)
+    }
+
+    /// `unordered`: only entry keys' values changed (see `AlignedDevice.writeDeferred`).
+    private func writeBlock(_ dir: UInt64, vcn: Int64, entries: [IndexEntry], unordered: Bool = false) throws {
+        if !unordered, indexBatch?.dir == dir {
+            if indexBatch!.blocks[vcn] == nil { indexBatch!.order.append(vcn) }
+            indexBatch!.blocks[vcn] = entries
+            return
+        }
+        try writeBlocksNow(dir, [(vcn, entries)], unordered: unordered)
+    }
+
+    /// Writes blocks as one staged write (they go out together: see `AlignedDevice`).
+    /// `fresh`: blocks nothing links yet, in blocks no write still on its way to the disk
+    /// links either (blocks are freed only at sync points, see `freeIndexBlocks`): they may
+    /// reach the disk before the change's earlier writes (`AlignedDevice.writeDeferredUnit`).
+    private func writeBlocksNow(_ dir: UInt64, _ blocks: [(vcn: Int64, entries: [IndexEntry])], unordered: Bool = false,
+                                fresh: Bool = false) throws {
+        guard !blocks.isEmpty else { return }
         let d = try file(dir)
         let info = try indexInfo(d)
         guard let alloc = info.allocation else { throw NTFSError.corrupt("no $INDEX_ALLOCATION") }
-        let b = encodeBlock(vcn: vcn, entries: entries, blockSize: info.blockSize)
-        try writeNonResident(alloc, offset: UInt64(vcn) * UInt64(info.vcnSize), bytes: b)
+        var parts: [(UInt64, [UInt8])] = []
+        for (vcn, entries) in blocks {
+            let b = encodeBlock(vcn: vcn, entries: entries, blockSize: info.blockSize, previousUSN: storedUSN(info, vcn: vcn))
+            var p = 0
+            for e in extents(alloc, offset: UInt64(vcn) * UInt64(info.vcnSize), count: b.count) {
+                guard let disk = e.disk else { throw NTFSError.corrupt("write into unallocated range") }
+                parts.append((disk, Array(b[p..<p + e.length])))
+                p += e.length
+            }
+        }
+        try dev.writeDeferredUnit(parts, unordered: unordered, group: dir, independent: fresh)
     }
 
-    /// Rewrites $INDEX_ROOT with `entries` (throws noSpace if the record can't hold it).
-    private func writeRoot(_ dir: UInt64, entries: [IndexEntry]) throws {
-        let d = try file(dir)
-        let info = try indexInfo(d)
+    /// The value of $INDEX_ROOT holding `entries`.
+    private func rootValue(_ info: IndexInfo, _ entries: [IndexEntry]) -> [UInt8] {
         var v = Array(info.root.value[0..<0x10])
         var body: [UInt8] = []
         for e in entries { body += e.encoded() }
@@ -63,6 +125,23 @@ extension NTFSVolume {
         hdr.put32(8, UInt32(0x10 + body.count))
         hdr[12] = entries.contains(where: { $0.hasSubnode }) ? 1 : 0
         v += hdr + body
+        return v
+    }
+
+    /// Rewrites $INDEX_ROOT with `entries` (throws noSpace if the record can't hold it).
+    private func writeRoot(_ dir: UInt64, entries: [IndexEntry]) throws {
+        if indexBatch?.dir == dir {
+            if indexBatch!.root == nil { indexBatch!.order.append(nil) }
+            indexBatch!.root = entries
+            return
+        }
+        try writeRootNow(dir, entries: entries)
+    }
+
+    private func writeRootNow(_ dir: UInt64, entries: [IndexEntry]) throws {
+        let d = try file(dir)
+        let info = try indexInfo(d)
+        let v = rootValue(info, entries)
         let frag = info.root.fragments[0]
         var ed = RecordEditor(try readRecord(frag.record))
         guard let p = ed.find(AttrType.indexRoot.rawValue, name: Self.i30) else { throw NTFSError.corrupt("$INDEX_ROOT") }
@@ -87,10 +166,10 @@ extension NTFSVolume {
 
     /// Path from the root to where `name` is (or would be inserted). The last node's `index` is
     /// the matching entry or the insertion position.
-    private func descend(_ info: IndexInfo, name: [UInt16], reference: UInt64?) throws -> (path: [PathNode], found: Bool) {
+    private func descend(_ info: IndexInfo, _ dir: UInt64, name: [UInt16], reference: UInt64?) throws -> (path: [PathNode], found: Bool) {
         var path: [PathNode] = []
         var vcn: Int64? = nil
-        var entries = info.rootEntries
+        var entries = rootEntries(info, dir)
         while true {
             var i = 0
             var found = false
@@ -107,12 +186,24 @@ extension NTFSVolume {
             guard let sub = entries[i].subnode else { return (path, false) }
             guard path.count < 64 else { throw NTFSError.corrupt("index too deep") }
             vcn = sub
-            entries = try readIndexBlock(info, vcn: sub).entries
+            entries = try node(info, dir, vcn: sub)
         }
     }
 
+    /// A block's entries, as the change being put together (`indexBatch`) left them.
+    private func node(_ info: IndexInfo, _ dir: UInt64, vcn: Int64) throws -> [IndexEntry] {
+        if let b = indexBatch, b.dir == dir, let es = b.blocks[vcn] { return es }
+        return try readIndexBlock(info, vcn: vcn).entries
+    }
+
+    /// The root's entries, as the change being put together left them.
+    private func rootEntries(_ info: IndexInfo, _ dir: UInt64) -> [IndexEntry] {
+        if let b = indexBatch, b.dir == dir, let r = b.root { return r }
+        return info.rootEntries
+    }
+
     /// Every real entry of the index in collation order (subnode pointers dropped).
-    private func allEntries(_ info: IndexInfo) throws -> [IndexEntry] {
+    private func allEntries(_ info: IndexInfo, _ dir: UInt64) throws -> [IndexEntry] {
         var out: [IndexEntry] = []
         var seen = Set<Int64>()
         func walk(_ entries: [IndexEntry], depth: Int) throws {
@@ -120,12 +211,12 @@ extension NTFSVolume {
             for e in entries {
                 if let s = e.subnode {
                     guard seen.insert(s).inserted else { throw NTFSError.corrupt("index loop") }
-                    try walk(try readIndexBlock(info, vcn: s).entries, depth: depth + 1)
+                    try walk(try node(info, dir, vcn: s), depth: depth + 1)
                 }
                 if !e.isLast { out.append(IndexEntry(reference: e.reference, flags: 0, key: e.key, subnode: nil)) }
             }
         }
-        try walk(info.rootEntries, depth: 0)
+        try walk(rootEntries(info, dir), depth: 0)
         return out
     }
 
@@ -133,14 +224,14 @@ extension NTFSVolume {
 
     /// Adds an entry. Atomic: a failure (typically noSpace) leaves the index as it was.
     func indexInsert(dir: UInt64, reference: UInt64, fileName: FileNameAttr) throws {
-        try undoable { try insertEntry(dir: dir, reference: reference, fileName: fileName) }
+        try undoable { try batched(dir) { try insertEntry(dir: dir, reference: reference, fileName: fileName) } }
     }
 
     private func insertEntry(dir: UInt64, reference: UInt64, fileName: FileNameAttr) throws {
         let d = try file(dir)
         let info = try indexInfo(d)
         let entry = IndexEntry(reference: reference, flags: 0, key: fileName.encoded(), subnode: nil)
-        var (path, found) = try descend(info, name: fileName.name, reference: nil)
+        var (path, found) = try descend(info, dir, name: fileName.name, reference: nil)
         if found { throw NTFSError.exists }
         let level = path.count - 1
         path[level].entries.insert(entry, at: path[level].index)
@@ -150,9 +241,11 @@ extension NTFSVolume {
                 return try writeBlock(dir, vcn: vcn, entries: leaf.entries)
             }
         } else if info.allocation == nil {
+            // A root without blocks: one write of the record (nothing to put together).
+            indexBatch = nil
             do { return try writeRoot(dir, entries: leaf.entries) } catch NTFSError.noSpace {}
             // The first index blocks: build them from scratch.
-            var all = try allEntries(info)
+            var all = try allEntries(info, dir)
             let pos = all.firstIndex(where: { compareNames(fileName.name, keyName($0)) < 0 }) ?? all.count
             all.insert(entry, at: pos)
             return try rebuild(dir, entries: all)
@@ -169,13 +262,13 @@ extension NTFSVolume {
     /// place has a longer key and its node can't grow; then nothing changes and it is noSpace.
     /// Atomic: a failure leaves the index as it was.
     func indexRemove(dir: UInt64, reference: UInt64, name: [UInt16]) throws {
-        try undoable { try removeEntry(dir: dir, reference: reference, name: name) }
+        try undoable { try batched(dir) { try removeEntry(dir: dir, reference: reference, name: name) } }
     }
 
     private func removeEntry(dir: UInt64, reference: UInt64, name: [UInt16]) throws {
         let d = try file(dir)
         let info = try indexInfo(d)
-        var (path, found) = try descend(info, name: name, reference: reference)
+        var (path, found) = try descend(info, dir, name: name, reference: reference)
         guard found else { throw NTFSError.notFound }
         let level = path.count - 1
         let i = path[level].index
@@ -188,8 +281,8 @@ extension NTFSVolume {
         }
         // An inner node's entry: the predecessor (largest key of the left subtree) or the
         // successor (smallest key of the right one), whichever is shorter, takes its place.
-        let left = try edgePath(info, from: leftChild, rightmost: true)
-        let right = try path[level].entries[i + 1].subnode.map { try edgePath(info, from: $0, rightmost: false) }
+        let left = try edgePath(info, dir, from: leftChild, rightmost: true)
+        let right = try path[level].entries[i + 1].subnode.map { try edgePath(info, dir, from: $0, rightmost: false) }
         let pred = leafEntry(left), succ = right.flatMap(leafEntry)
         let useRight: Bool
         switch (pred, succ) {
@@ -198,7 +291,8 @@ extension NTFSVolume {
         case (_?, nil): useRight = false
         case (nil, nil):
             // Not a well-formed B-tree (empty leaves): rebuild it.
-            var all = try allEntries(info)
+            indexBatch = nil
+            var all = try allEntries(info, dir)
             all.removeAll { MFTRef.record($0.reference) == MFTRef.record(reference) && keyName($0) == name }
             return try rebuild(dir, entries: all, slack: false)
         }
@@ -207,26 +301,138 @@ extension NTFSVolume {
         full[level].index = useRight ? i + 1 : i
         full += useRight ? right! : left
         let leafLevel = full.count - 1
-        // Into the inner node first (the only step that can run out of space: a longer key may
-        // make the node grow or split), then out of its leaf (which may stay empty for a moment).
-        // A failure in the first step changes nothing; the leaf below is never touched by it.
+        // Out of its leaf, into the inner node (in place of the entry removed). The nodes in
+        // between are written too (unchanged): on the disk the change goes copy-on-write up to
+        // the inner node (see `IndexBatch`), so the neighbour is listed once at every point.
+        // Only the second step can run out of space (a longer key may make the node grow or
+        // split); the undo then puts everything back.
         full[leafLevel].entries.remove(at: full[leafLevel].index)
         full[level].entries[i] = IndexEntry(reference: moving.reference, flags: 1, key: moving.key, subnode: leftChild)
         let leafEmpty = isEmptyNode(full[leafLevel].entries)
         if moving.encodedLength <= target.encodedLength {
             // Same size or smaller: fits where the old entry was.
-            try writeNode(dir, full[level])
             try writeNode(dir, full[leafLevel])
+            for l in (level + 1)..<leafLevel { try writeNode(dir, full[l]) }
+            try writeNode(dir, full[level])
             if leafEmpty { try rebalance(dir, path: full, level: leafLevel) }
             return
         }
         // A longer key: the node may overflow and split (rare), which changes the path to the
         // leaf (not the leaf itself, which keeps its block).
-        try storeNode(dir, path: Array(full[0...level]), level: level)
         try writeNode(dir, full[leafLevel])
+        for l in (level + 1)..<leafLevel { try writeNode(dir, full[l]) }
+        try storeNode(dir, path: Array(full[0...level]), level: level)
         if leafEmpty, let vcn = full[leafLevel].vcn {
             try rebalanceEmptyLeaf(dir, vcn: vcn, separator: moving, rightSide: useRight)
         }
+    }
+
+    // MARK: Writing a change
+
+    /// Runs a B-tree change of `dir`'s index with its node writes put together (`IndexBatch`),
+    /// then writes them (`emitBatch`).
+    private func batched<T>(_ dir: UInt64, _ body: () throws -> T) throws -> T {
+        if indexBatch != nil { return try body() }
+        indexBatch = IndexBatch(dir: dir)
+        defer { indexBatch = nil }
+        let r = try body()
+        if let b = indexBatch {
+            indexBatch = nil
+            try emitBatch(b)
+        }
+        return r
+    }
+
+    /// Writes a change copy-on-write: every changed node except the topmost one (the root, or
+    /// the one block no other changed node links) goes to a newly allocated block, all of them
+    /// in one write (nothing refers to them yet); then the topmost node is written in place,
+    /// which switches the directory over to the new nodes in one write; then the blocks no
+    /// longer used are freed (after every other change of the directory still on its way, see
+    /// `AlignedDevice.awaitGroups`). On the disk the directory lists its entries the old way
+    /// or the new way at every point, each exactly once.
+    /// When the change has no single topmost node, or no block is left to copy into (a full
+    /// volume), the nodes are written in place in the order the change made them.
+    private func emitBatch(_ b: IndexBatch) throws {
+        let dir = b.dir
+        let blocks = b.blocks.filter { !b.frees.contains($0.key) }
+        var linked = Set<Int64>()
+        for es in blocks.values { for e in es { if let s = e.subnode { linked.insert(s) } } }
+        for e in b.root ?? [] { if let s = e.subnode { linked.insert(s) } }
+        let unlinked = blocks.keys.filter { !linked.contains($0) }
+        // The topmost node: nil = the root.
+        var top: Int64??
+        if b.root != nil {
+            if unlinked.isEmpty { top = .some(nil) }
+        } else if unlinked.count == 1, !b.fresh.contains(unlinked[0]) {
+            top = .some(unlinked[0])
+        }
+        var remap: [Int64: Int64] = [:]
+        if let t = top {
+            let copy = blocks.keys.filter { $0 != t && !b.fresh.contains($0) }.sorted()
+            if !copy.isEmpty {
+                if let got = try? undoable({ try allocateIndexBlocks(dir, count: copy.count) }) {
+                    for (o, n) in zip(copy, got) { remap[o] = n }
+                } else {
+                    top = nil
+                }
+            }
+        }
+        func mapped(_ es: [IndexEntry]) -> [IndexEntry] {
+            remap.isEmpty ? es : es.map { e in
+                var e = e
+                if let s = e.subnode, let m = remap[s] { e.subnode = m }
+                return e
+            }
+        }
+        var frees = b.frees
+        // Nodes whose entries the change may carry elsewhere: those it changes or lets go of
+        // (a merge empties a node into its sibling), as they were before it.
+        let sources = Set(b.blocks.keys).union(b.frees).subtracting(b.fresh).sorted()
+        if let t = top {
+            // The copies hold what earlier changes still on their way to the disk wrote into
+            // the nodes (an entry whose record is not on the disk yet, say): what links them
+            // waits for those writes (a node written in place follows them anyway).
+            if sources.count + (b.root == nil ? 0 : 1) > 1 {
+                try dev.awaitWrites(at: nodeRanges(dir, sources, root: b.root != nil))
+            }
+            try writeBlocksNow(dir, blocks.filter { $0.key != t }.map { (remap[$0.key] ?? $0.key, mapped($0.value)) }
+                                        .sorted { $0.0 < $1.0 }, fresh: true)
+            if let tv = t { try writeBlocksNow(dir, [(tv, mapped(blocks[tv]!))]) } else { try writeRootNow(dir, entries: mapped(b.root!)) }
+            frees.formUnion(remap.keys)
+        } else {
+            if sources.count + (b.root == nil ? 0 : 1) > 1 {
+                try dev.awaitWrites(at: nodeRanges(dir, sources, root: b.root != nil))
+            }
+            for n in b.order {
+                if let v = n {
+                    if let es = blocks[v] { try writeBlocksNow(dir, [(v, es)]) }
+                } else {
+                    try writeRootNow(dir, entries: b.root!)
+                }
+            }
+        }
+        try freeIndexBlocks(dir, Array(frees).sorted())
+    }
+
+    /// Where the nodes are on the disk (byte ranges): the blocks, and the root's record.
+    private func nodeRanges(_ dir: UInt64, _ vcns: [Int64], root: Bool) throws -> [(offset: UInt64, length: Int)] {
+        var out: [(offset: UInt64, length: Int)] = []
+        let d = try file(dir)
+        let info = try indexInfo(d)
+        if let alloc = info.allocation {
+            for vcn in vcns {
+                for e in extents(alloc, offset: UInt64(vcn) * UInt64(info.vcnSize), count: info.blockSize) {
+                    if let disk = e.disk { out.append((disk, e.length)) }
+                }
+            }
+        }
+        if root, let mft = try file(MFTRef.mft).attribute(.data) {
+            let rec = info.root.fragments.first?.record ?? dir
+            for e in extents(mft, offset: rec * UInt64(recordSize), count: recordSize) {
+                if let disk = e.disk { out.append((disk, e.length)) }
+            }
+        }
+        return out
     }
 
     // MARK: B-tree nodes
@@ -248,12 +454,12 @@ extension NTFSVolume {
 
     /// Path from block `vcn` down its rightmost (or leftmost) edge to a leaf. The leaf's index is
     /// its last (or first) real entry, -1 when it has none.
-    private func edgePath(_ info: IndexInfo, from vcn: Int64, rightmost: Bool) throws -> [PathNode] {
+    private func edgePath(_ info: IndexInfo, _ dir: UInt64, from vcn: Int64, rightmost: Bool) throws -> [PathNode] {
         var out: [PathNode] = []
         var v = vcn
         while true {
             guard out.count < 64 else { throw NTFSError.corrupt("index too deep") }
-            let es = try readIndexBlock(info, vcn: v).entries
+            let es = try node(info, dir, vcn: v)
             let i = rightmost ? es.count - 1 : 0
             if let sub = es[i].subnode {
                 out.append(PathNode(vcn: v, entries: es, index: i))
@@ -334,6 +540,7 @@ extension NTFSVolume {
                 }
             }
             let fresh = try allocateIndexBlocks(dir, count: newBlocks)
+            if indexBatch?.dir == dir { indexBatch!.fresh.formUnion(fresh) }
             // Growing the allocation takes room in the record: plan again if the root no
             // longer fits.
             if let root = writes.first(where: { $0.vcn == nil }), newBlocks > 0, attempt < 2,
@@ -380,17 +587,20 @@ extension NTFSVolume {
             guard let leftVCN = sep.subnode, let rightVCN = parent.entries[sepIndex + 1].subnode else {
                 throw NTFSError.corrupt("index node without sub-node")
             }
-            let leftEntries = leftVCN == vcn ? node.entries : try readIndexBlock(info, vcn: leftVCN).entries
-            let rightEntries = rightVCN == vcn ? node.entries : try readIndexBlock(info, vcn: rightVCN).entries
+            let leftEntries = leftVCN == vcn ? node.entries : try self.node(info, dir, vcn: leftVCN)
+            let rightEntries = rightVCN == vcn ? node.entries : try self.node(info, dir, vcn: rightVCN)
             let leftEnd = leftEntries.last!
             let down = IndexEntry(reference: sep.reference, flags: leftEnd.subnode != nil ? 1 : 0, key: sep.key,
                                   subnode: leftEnd.subnode)
             let combined = Array(leftEntries.dropLast()) + [down] + rightEntries
             if entriesSize(combined) <= cap {
                 // Merge into the right block; the parent's next entry already points there.
-                try writeBlock(dir, vcn: rightVCN, entries: combined)
+                // The parent lets go of the left block first, then the right block takes its
+                // entries and the separator, then the left block is freed: on the disk no entry
+                // is ever listed twice or out of order (some are not listed for a moment).
                 parent.entries.remove(at: sepIndex)
                 try writeNode(dir, parent)
+                try writeBlock(dir, vcn: rightVCN, entries: combined)
                 try freeIndexBlocks(dir, [leftVCN])
                 path[level - 1] = parent
                 if parent.vcn == nil || !isEmptyNode(parent.entries) { return }
@@ -399,24 +609,29 @@ extension NTFSVolume {
                 continue
             }
             let (l, s, r) = try split(combined, cap: cap, maxSeparator: sep.encodedLength)
-            try writeBlock(dir, vcn: leftVCN, entries: l)
-            try writeBlock(dir, vcn: rightVCN, entries: r)
+            // Borrowing: the sibling gives up its entries first, then the parent takes the new
+            // separator, then the empty node takes its share (the order that never lists an
+            // entry twice or out of order on the disk).
+            let nodeIsLeft = leftVCN == vcn
+            if nodeIsLeft { try writeBlock(dir, vcn: rightVCN, entries: r) } else { try writeBlock(dir, vcn: leftVCN, entries: l) }
             parent.entries[sepIndex] = IndexEntry(reference: s.reference, flags: 1, key: s.key, subnode: leftVCN)
             path[level - 1] = parent
             path[level - 1].index = sepIndex
-            return try storeNode(dir, path: path, level: level - 1)
+            try storeNode(dir, path: path, level: level - 1)
+            if nodeIsLeft { try writeBlock(dir, vcn: leftVCN, entries: l) } else { try writeBlock(dir, vcn: rightVCN, entries: r) }
+            return
         }
     }
 
     /// Rebalances the empty leaf `vcn` next to `separator` after the tree above it changed.
     private func rebalanceEmptyLeaf(_ dir: UInt64, vcn: Int64, separator: IndexEntry, rightSide: Bool) throws {
         let info = try indexInfo(try file(dir))
-        var (path, found) = try descend(info, name: keyName(separator), reference: separator.reference)
+        var (path, found) = try descend(info, dir, name: keyName(separator), reference: separator.reference)
         guard found else { return }
         let k = path[path.count - 1].index + (rightSide ? 1 : 0)
         guard k < path[path.count - 1].entries.count, let child = path[path.count - 1].entries[k].subnode else { return }
         path[path.count - 1].index = k
-        path += try edgePath(info, from: child, rightmost: !rightSide)
+        path += try edgePath(info, dir, from: child, rightmost: !rightSide)
         guard path.last!.vcn == vcn, isEmptyNode(path.last!.entries) else { return }
         try rebalance(dir, path: path, level: path.count - 1)
     }
@@ -426,6 +641,18 @@ extension NTFSVolume {
     /// Marks `count` free blocks used and returns their VCNs, growing $INDEX_ALLOCATION (by
     /// doubling, so it stays in few runs) when there are not enough.
     private func allocateIndexBlocks(_ dir: UInt64, count: Int) throws -> [Int64] {
+        do {
+            return try allocateIndexBlocksOnce(dir, count: count)
+        } catch NTFSError.noSpace where !(pendingIndexFrees[dir]?.vcns.isEmpty ?? true) {
+            // Out of room with blocks waiting to be freed (`freeIndexBlocks`): a sync point
+            // now (everything durable, so no write on its way links them), then again.
+            try flushIndexFrees()
+            try dev.flush()
+            return try allocateIndexBlocksOnce(dir, count: count)
+        }
+    }
+
+    private func allocateIndexBlocksOnce(_ dir: UInt64, count: Int) throws -> [Int64] {
         guard count > 0 else { return [] }
         let d = try file(dir)
         let info = try indexInfo(d)
@@ -439,6 +666,13 @@ extension NTFSVolume {
         while free.count < count, i < total {
             if i >> 3 >= bits.count || bits[i >> 3] & (1 << (i & 7)) == 0 { free.append(i) }
             i += 1
+        }
+        if free.count < count, let p = pendingIndexFrees[dir], p.vcns.count >= count - free.count {
+            // Rather than growing, a sync point frees the blocks changes let go of (see
+            // `freeIndexBlocks`): everything durable, so nothing on its way links them.
+            try flushIndexFrees()
+            try dev.flush()
+            return try allocateIndexBlocksOnce(dir, count: count)
         }
         if free.count < count {
             let least = total + count - free.count
@@ -466,9 +700,39 @@ extension NTFSVolume {
         return free.map { Int64($0) * per }
     }
 
-    /// Marks blocks free in the directory's $I30 $BITMAP.
+    /// Blocks a change no longer uses. They stay marked used in the directory's $I30 $BITMAP
+    /// (an unused block marked used is only a leak) until the next sync point
+    /// (`flushIndexFrees`), so a block is never handed out again while the disk may still link
+    /// it: new blocks can then go out before the writes of their change that come earlier
+    /// (`writeBlocksNow`), and an interrupted session leaks them at worst.
     private func freeIndexBlocks(_ dir: UInt64, _ vcns: [Int64]) throws {
         guard !vcns.isEmpty else { return }
+        if indexBatch?.dir == dir {
+            indexBatch!.frees.formUnion(vcns)
+            return
+        }
+        let seq = try file(dir).sequence
+        if pendingIndexFrees[dir]?.sequence != seq { pendingIndexFrees[dir] = (seq, []) }
+        pendingIndexFrees[dir]!.vcns.formUnion(vcns)
+    }
+
+    /// Frees the blocks changes let go of since the last sync point (`freeIndexBlocks`), each
+    /// directory's after every write of it still on its way to the disk (one may still link
+    /// them there, see `AlignedDevice.awaitGroups`). Called by `finishWriting`, which then
+    /// makes everything durable before any block can be handed out again.
+    func flushIndexFrees() throws {
+        let all = pendingIndexFrees
+        pendingIndexFrees.removeAll()
+        for (dir, p) in all.sorted(by: { $0.key < $1.key }) where !p.vcns.isEmpty {
+            // A directory deleted since (its record free or used again) has nothing to free.
+            guard let d = try? file(dir), d.isDirectory, d.sequence == p.sequence,
+                  (try? indexInfo(d))?.bitmap != nil else { continue }
+            dev.awaitGroups([dir])
+            try freeIndexBlocksNow(dir, Array(p.vcns).sorted())
+        }
+    }
+
+    private func freeIndexBlocksNow(_ dir: UInt64, _ vcns: [Int64]) throws {
         let info = try indexInfo(try file(dir))
         guard let bm = info.bitmap else { throw NTFSError.corrupt("index without $BITMAP") }
         let per = Int64(max(1, info.blockSize / info.vcnSize))
@@ -558,13 +822,14 @@ extension NTFSVolume {
     func indexUpdateKey(dir: UInt64, reference: UInt64, fileName: FileNameAttr) throws {
         let d = try file(dir)
         let info = try indexInfo(d)
-        let (path, found) = try descend(info, name: fileName.name, reference: reference)
+        let (path, found) = try descend(info, dir, name: fileName.name, reference: reference)
         guard found else { throw NTFSError.notFound }
         var node = path.last!
         let key = fileName.encoded()
         guard node.entries[node.index].key.count == key.count else { throw NTFSError.corrupt("index key size") }
         node.entries[node.index].key = key
-        if let vcn = node.vcn { try writeBlock(dir, vcn: vcn, entries: node.entries) }
+        // The size and times in a key are a copy for directory listings, right in any order.
+        if let vcn = node.vcn { try writeBlock(dir, vcn: vcn, entries: node.entries, unordered: true) }
         else { try writeRoot(dir, entries: node.entries) }
     }
 
@@ -572,7 +837,7 @@ extension NTFSVolume {
     /// to index blocks.
     func indexMakeRoom(dir: UInt64, bytes: Int) throws {
         let info = try indexInfo(try file(dir))
-        try rebuild(dir, entries: try allEntries(info), reserve: bytes)
+        try rebuild(dir, entries: try allEntries(info, dir), reserve: bytes)
     }
 
     // MARK: Rebuild
@@ -582,6 +847,8 @@ extension NTFSVolume {
     /// `reserve` is how many bytes of the base record must be free afterwards (for a new
     /// attribute such as a longer $FILE_NAME); more of the index moves out to blocks for it.
     private func rebuild(_ dir: UInt64, entries: [IndexEntry], reserve: Int = 0, slack: Bool = true) throws {
+        // The new nodes hold every entry, as earlier changes still on their way left them.
+        dev.awaitGroups([dir])
         var info = try indexInfo(try file(dir))
         if info.allocation == nil {
             let size = entries.reduce(0) { $0 + $1.encodedLength } + Self.endEntry(nil).encodedLength
@@ -616,7 +883,10 @@ extension NTFSVolume {
         guard rootRoom >= endRoom else { throw NTFSError.noSpace }
         var nodes: [(vcn: Int64, entries: [IndexEntry])] = []
         let vcnsPerBlock = Int64(max(1, info.blockSize / info.vcnSize))
-        func newVCN() -> Int64 { Int64(nodes.count) * vcnsPerBlock }
+        // With blocks already there the new tree goes into free blocks (numbered as
+        // placeholders here, -1, -2 …), so the old one stays intact until the root switches.
+        let fresh = info.allocation != nil
+        func newVCN() -> Int64 { fresh ? -Int64(nodes.count + 1) : Int64(nodes.count) * vcnsPerBlock }
 
         // Level by level, until what is left fits in the root.
         var items = entries
@@ -655,26 +925,107 @@ extension NTFSVolume {
 
         // Make room for the blocks (shrinking the root first so the new attributes fit), then
         // write them and the root.
-        if info.allocation == nil {
-            // The root must shrink before $INDEX_ALLOCATION/$BITMAP fit beside it; if adding them
-            // fails, put the entries back so the directory keeps its contents.
-            let originalRoot = info.rootEntries
-            try writeRoot(dir, entries: [Self.endEntry(nil)])
-            do {
-                try ensureIndexBlocks(dir, count: nodes.count)
-            } catch {
-                try? writeRoot(dir, entries: originalRoot)
-                throw error
+        if fresh {
+            // New blocks for the whole tree, written before the root switches over to them;
+            // the old blocks are freed after (see `AlignedDevice`).
+            let before = try info.bitmap.map { try read($0, offset: 0, count: Int($0.size)) } ?? []
+            let got = try allocateIndexBlocks(dir, count: nodes.count)
+            func real(_ v: Int64?) -> Int64? { v.map { $0 < 0 ? got[Int(-$0) - 1] : $0 } }
+            func mapped(_ es: [IndexEntry]) -> [IndexEntry] {
+                es.map { e in var e = e; e.subnode = real(e.subnode); return e }
             }
-        } else {
+            // All new blocks in one write (nothing refers to them yet).
+            try writeBlocksNow(dir, nodes.map { (real($0.vcn)!, mapped($0.entries)) }, fresh: true)
+            try writeRoot(dir, entries: mapped(items + [Self.endEntry(lastPtr)]))
+            var old: [Int64] = []
+            for i in 0..<before.count * 8 where before[i >> 3] & (1 << (i & 7)) != 0 {
+                let v = Int64(i) * vcnsPerBlock
+                if !got.contains(v) { old.append(v) }
+            }
+            try freeIndexBlocks(dir, old)
+            return
+        }
+        // The first blocks: written into new clusters, then one write of the record switches
+        // the root over to them together with the new $INDEX_ALLOCATION and $BITMAP.
+        if try addFirstBlocks(dir, nodes: nodes, root: items + [Self.endEntry(lastPtr)]) { return }
+        // Otherwise (the record can't take it all at once): the root must shrink before
+        // $INDEX_ALLOCATION/$BITMAP fit beside it; if adding them fails, put the entries back
+        // so the directory keeps its contents. (On the disk the entries are not listed for a
+        // moment, never listed wrongly.)
+        let originalRoot = info.rootEntries
+        try writeRoot(dir, entries: [Self.endEntry(nil)])
+        do {
             try ensureIndexBlocks(dir, count: nodes.count)
+        } catch {
+            try? writeRoot(dir, entries: originalRoot)
+            throw error
         }
-        info = try indexInfo(try file(dir))
-        for n in nodes {
-            let b = encodeBlock(vcn: n.vcn, entries: n.entries, blockSize: info.blockSize)
-            try writeNonResident(info.allocation!, offset: UInt64(n.vcn) * UInt64(info.vcnSize), bytes: b)
-        }
+        try writeBlocksNow(dir, nodes.map { ($0.vcn, $0.entries) })
         try writeRoot(dir, entries: items + [Self.endEntry(lastPtr)])
+    }
+
+    /// A directory's first index blocks in one step: the blocks go into newly allocated
+    /// clusters (nothing refers to them yet), then a single write of the directory's record
+    /// replaces the root's entries by `root` and adds $INDEX_ALLOCATION and $BITMAP. On the
+    /// disk the directory lists its entries either the old way or the new way, never neither.
+    /// Returns false (having changed nothing) when the record can't take it in one write.
+    private func addFirstBlocks(_ dir: UInt64, nodes: [(vcn: Int64, entries: [IndexEntry])], root: [IndexEntry]) throws -> Bool {
+        let info = try indexInfo(try file(dir))
+        guard info.allocation == nil, info.root.fragments.first?.record == dir, !nodes.isEmpty else { return false }
+        let bs = info.blockSize
+        let per = Int64(max(1, bs / info.vcnSize))
+        // Blocks 0, 1, 2 … in order (as `rebuild` numbers them).
+        guard nodes.enumerated().allSatisfy({ $0.element.vcn == Int64($0.offset) * per }) else { return false }
+        let bitmapBytes = align8((nodes.count + 7) / 8)
+        guard bitmapBytes <= 0x40 else { return false }
+        let cs = clusterSize
+        let bytes = nodes.count * bs
+        let clusters = (bytes + cs - 1) / cs
+        var runs = try allocateClusters(clusters, unit: max(1, bs / cs))
+        do {
+            var vcn: Int64 = 0
+            for i in runs.indices { runs[i].vcn = vcn; vcn += runs[i].length }
+            // Where block k goes on the disk (for its update sequence number).
+            func disk(_ at: Int) -> UInt64 {
+                var skip = at / cs
+                for r in runs {
+                    if skip < Int(r.length) { return UInt64(r.lcn! + Int64(skip)) * UInt64(cs) + UInt64(at % cs) }
+                    skip -= Int(r.length)
+                }
+                return 0
+            }
+            var buf: [UInt8] = []
+            buf.reserveCapacity(clusters * cs)
+            for n in nodes { buf += encodeBlock(vcn: n.vcn, entries: n.entries, blockSize: bs, previousUSN: storedUSN(diskOffset: disk(buf.count))) }
+            buf += [UInt8](repeating: 0, count: clusters * cs - buf.count)
+            var ed = RecordEditor(try readRecord(dir))
+            guard let p = ed.find(AttrType.indexRoot.rawValue, name: Self.i30) else { throw NTFSError.corrupt("$INDEX_ROOT") }
+            try ed.setResidentValue(at: p, rootValue(info, root))
+            var bits = [UInt8].zeros(bitmapBytes)
+            for i in 0..<nodes.count { bits[i >> 3] |= 1 << (i & 7) }
+            try ed.insert(AttrEncode.nonResident(type: AttrType.indexAllocation.rawValue, name: Self.i30, runs: runs,
+                                                 lowestVCN: 0, highestVCN: Int64(clusters) - 1,
+                                                 allocatedSize: UInt64(clusters * cs), dataSize: UInt64(bytes),
+                                                 initializedSize: UInt64(bytes), instance: ed.nextInstance()))
+            try ed.insert(AttrEncode.resident(type: .bitmap, name: Self.i30, value: bits, instance: ed.nextInstance()))
+            var at = 0
+            var parts: [(UInt64, [UInt8])] = []
+            for r in runs {
+                let n = Int(r.length) * cs
+                parts.append((UInt64(r.lcn!) * UInt64(cs), Array(buf[at..<at + n])))
+                at += n
+            }
+            // New clusters nothing refers to yet.
+            try dev.writeDeferredUnit(parts, group: dir, independent: true)
+            try commitBaseRecord(ed)
+            return true
+        } catch NTFSError.noSpace {
+            try? freeClusters(runs)
+            return false
+        } catch {
+            try? freeClusters(runs)
+            throw error
+        }
     }
 
     /// Bytes the first index blocks add to the base record: $INDEX_ALLOCATION ($I30, one run;
@@ -737,7 +1088,7 @@ extension NTFSVolume {
         let info = try indexInfo(d)
         let bytes = UInt64(blocks * info.blockSize)
         let clusters = Int((bytes + UInt64(clusterSize) - 1) / UInt64(clusterSize))
-        var runs = try allocateClusters(clusters)
+        var runs = try allocateClusters(clusters, unit: max(1, info.blockSize / clusterSize))
         var vcn: Int64 = 0
         for i in runs.indices { runs[i].vcn = vcn; vcn += runs[i].length }
         // Room for both attributes (and their attribute list entries) in the base record.

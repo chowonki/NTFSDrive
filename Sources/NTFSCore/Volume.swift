@@ -25,6 +25,8 @@ public enum MFTRef {
 public struct NTFSFile {
     public let record: UInt64
     public let sequence: UInt16
+    /// The link count in the record header: the number of the file's $FILE_NAME attributes,
+    /// DOS (8.3) names included. The links user space sees are `links`.
     public let linkCount: UInt16
     public let isDirectory: Bool
     public var attributes: [Attribute]
@@ -46,6 +48,8 @@ public struct NTFSFile {
         let names = fileNames
         return names.first { $0.namespace != 2 } ?? names.first
     }
+    /// The file's links as Windows and POSIX count them: its names that are not DOS names.
+    public var links: Int { fileNames.filter { $0.namespace != 2 }.count }
     public var standardInfo: [UInt8]? { attribute(.standardInformation)?.value }
 
     // A damaged (too short) $STANDARD_INFORMATION reads as zeros rather than out of bounds.
@@ -86,10 +90,20 @@ public struct NTFSFile {
 public struct DirEntry {
     public let reference: UInt64
     public let fileName: FileNameAttr
+    /// The entry was found by the file's DOS (8.3) name: `fileName` is the Win32 name the
+    /// lookup gave for it.
+    var viaAlias = false
     public var record: UInt64 { MFTRef.record(reference) }
     /// The name as macOS sees it (Windows-safe stand-ins mapped back, see `NTFSNames`).
     public var name: String { NTFSNames.displayName(fileName.name) }
     public var isDirectory: Bool { fileName.fileAttributes & FileAttr.directory != 0 }
+}
+
+extension Attribute {
+    /// Other non-resident attributes of record 8 (e.g. an attribute list) occupy ordinary space.
+    var isBadClusterStream: Bool {
+        owner == MFTRef.badClus && type == AttrType.data.rawValue && name == Array("$Bad".utf16) && nonResident
+    }
 }
 
 public final class NTFSVolume {
@@ -115,16 +129,27 @@ public final class NTFSVolume {
     var pendingDirUpdates: Set<UInt64> = []
     /// Files unlinked while still open: nameless but kept until `releaseOrphan`.
     var orphans: Set<UInt64> = []
-    let lock = NSRecursiveLock()
+    /// The B-tree change of a directory index being put together (`IndexWriter`): its nodes are
+    /// written together at the end, new blocks first, then the one write that links them.
+    var indexBatch: IndexBatch?
+    /// Index blocks to free at the next sync point, per directory (with its sequence number).
+    var pendingIndexFrees: [UInt64: (sequence: UInt16, vcns: Set<Int64>)] = [:]
+    /// Update sequence numbers of records about to be reused (see `writeRecord`).
+    var reusedRecordUSN: [UInt64: UInt16] = [:]
+    /// Every public call holds it; its outermost hold is one operation of the ordered
+    /// write-back (`AlignedDevice.beginOp`).
+    let lock = OperationLock()
     /// Creates files the way NTFS Drive 1.0.x did: each new record gets its own copy of the
     /// parent's security descriptor instead of a $Secure id. Only for testing how such files
     /// are handled.
     public var legacyInlineSecurity = false
     private var recordCache: [UInt64: MFTRecord] = [:]
+    private var probingPastInitialized = false
     private var recordCacheOrder: [UInt64] = []
 
     public init(device: BlockDevice) throws {
         dev = AlignedDevice(device)
+        lock.device = dev
         boot = try BootSector(try dev.read(at: 0, count: 512))
         guard boot.totalSectors * UInt64(boot.bytesPerSector) <= device.size + UInt64(boot.bytesPerSector) else {
             throw NTFSError.corrupt("volume larger than device")
@@ -151,9 +176,12 @@ public final class NTFSVolume {
 
     func readRecord(_ n: UInt64) throws -> MFTRecord {
         lock.lock(); defer { lock.unlock() }
+        // A preallocated, uninitialized slot may still contain a valid FILE from an old use:
+        // past the initialized size only a record `isRecordPastInitialized` vouches for is read.
+        let past = n >= min(mftData.initializedSize, mftData.dataSize) / UInt64(recordSize)
+        if past { guard try isRecordPastInitialized(n) else { throw NTFSError.notFound } }
         if let r = recordCache[n] { return r }
-        let (byteOfs, overflow) = n.multipliedReportingOverflow(by: UInt64(recordSize))
-        guard !overflow, byteOfs + UInt64(recordSize) <= mftData.dataSize else { throw NTFSError.notFound }
+        let byteOfs = n * UInt64(recordSize)
         var b = try readNonResident(mftData, offset: byteOfs, count: recordSize)
         guard Array(b[0..<4]) == Array("FILE".utf8) else {
             if b.allSatisfy({ $0 == 0 }) || Array(b[0..<4]) == Array("BAAD".utf8) { throw NTFSError.notFound }
@@ -173,6 +201,30 @@ public final class NTFSVolume {
             recordCacheOrder.removeFirst(1024)
         }
         return r
+    }
+
+    /// Whether slot `n`, past $MFT's initialized size, holds a record all the same. NTFS Drive
+    /// 1.0 and 1.1 took the first free bit of $MFT:$BITMAP for a new file without looking at
+    /// the initialized size and without raising it, so on a volume where Windows had extended
+    /// $MFT ahead of use their files can sit there: marked used in the bitmap, in use, written
+    /// with their own record number. Such a record is the file it says it is (reading it as
+    /// "not there" would hide an intact file and leave its directory entry dangling). A slot
+    /// that is not marked used, or holds anything else (a stale record of an earlier file
+    /// system carries the number and state it had then; the caller's checks reject what is no
+    /// record at all), stays unread. `repairMFTInitializedSize` ends the state.
+    func isRecordPastInitialized(_ n: UInt64) throws -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        // $MFT's own records are needed to answer this: never one of those.
+        guard n >= MFTRef.firstUser, !probingPastInitialized, mftData.initializedSize <= mftData.dataSize,
+              mftData.initializedSize % UInt64(recordSize) == 0,
+              n < mftData.dataSize / UInt64(recordSize) else { return false }
+        probingPastInitialized = true
+        defer { probingPastInitialized = false }
+        guard let bm = try file(MFTRef.mft).attribute(.bitmap), n >> 3 < bm.size,
+              try read(bm, offset: n >> 3, count: 1)[0] & (1 << UInt8(n & 7)) != 0 else { return false }
+        var b = try readNonResident(mftData, offset: n * UInt64(recordSize), count: recordSize)
+        guard Array(b[0..<4]) == Array("FILE".utf8), (try? Fixup.apply(&b)) != nil else { return false }
+        return b.u16(0x16) & 1 != 0 && b.u32(0x2C) == UInt32(truncatingIfNeeded: n)
     }
 
     func invalidateRecord(_ n: UInt64) {
@@ -210,19 +262,27 @@ public final class NTFSVolume {
             } else {
                 list = listRec.value
             }
-            var seen: Set<UInt64> = [n]
+            // Only the attributes the list names (record and instance) are the file's, as
+            // other implementations read them: an attribute of an extension record that the
+            // list does not name (what an interrupted session leaves between writing it there
+            // and listing it) is nobody's.
+            var listed: [UInt64: Set<UInt16>] = [:]
             var p = 0
             while p + 0x1A <= list.count {
                 let len = Int(list.u16(p + 4))
                 guard len >= 0x1A, p + len <= list.count else { break }
                 let rec = MFTRef.record(list.u64(p + 0x10))
-                if !seen.contains(rec) {
-                    seen.insert(rec)
-                    extensions.append(rec)
-                    let er = try readRecord(rec)
-                    if er.inUse, er.isExtension, er.baseRecord == n { recs += try er.attributes() }
+                if rec != n {
+                    if listed[rec] == nil { extensions.append(rec) }
+                    listed[rec, default: []].insert(list.u16(p + 0x18))
                 }
                 p += len
+            }
+            for rec in extensions {
+                let er = try readRecord(rec)
+                if er.inUse, er.isExtension, er.baseRecord == n {
+                    recs += try er.attributes().filter { listed[rec]!.contains($0.instance) }
+                }
             }
         }
         // Merge fragments by (type, name).
@@ -520,6 +580,48 @@ public final class NTFSVolume {
 
     var bitmapCache: [UInt8]?
 
+    /// The clusters $BadClus lists (see `badClusters()`), and whether this session has made
+    /// sure their $Bitmap bits are set.
+    var badClustersCache: [Range<Int>]?
+    var badClustersReserved = false
+
+    /// The writer never changes $BadClus:$Bad. Cache only a successful lookup, so an I/O
+    /// failure cannot turn a bad cluster into free space for the rest of the session.
+    func badClusters() throws -> [Range<Int>] {
+        lock.lock(); defer { lock.unlock() }
+        if let b = badClustersCache { return b }
+        guard let stream = try file(MFTRef.badClus).attributes.first(where: \.isBadClusterStream) else {
+            throw NTFSError.corrupt("missing $BadClus:$Bad")
+        }
+        var ranges: [Range<Int>] = []
+        for run in stream.runs {
+            guard let lcn = run.lcn else { continue }
+            // file() checked every mapped run against the volume bounds.
+            ranges.append(Int(lcn)..<Int(lcn + run.length))
+        }
+        ranges.sort { $0.lowerBound < $1.lowerBound }
+        var merged: [Range<Int>] = []
+        for r in ranges where !r.isEmpty {
+            if let last = merged.last, r.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
+            } else {
+                merged.append(r)
+            }
+        }
+        badClustersCache = merged
+        return merged
+    }
+
+    /// The range of `ranges` (sorted, disjoint) that holds cluster `c`.
+    static func range(holding c: Int, in ranges: [Range<Int>]) -> Range<Int>? {
+        var lo = 0, hi = ranges.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if ranges[mid].upperBound <= c { lo = mid + 1 } else { hi = mid }
+        }
+        return lo < ranges.count && ranges[lo].contains(c) ? ranges[lo] : nil
+    }
+
     func bitmap() throws -> [UInt8] {
         lock.lock(); defer { lock.unlock() }
         if let b = bitmapCache { return b }
@@ -532,5 +634,25 @@ public final class NTFSVolume {
         guard b.count == need else { throw NTFSError.corrupt("$Bitmap") }
         bitmapCache = b
         return b
+    }
+}
+
+/// The volume's lock: a recursive lock whose outermost hold is one operation of the device's
+/// ordered write-back, so the writes of one call keep their order on the disk and the writes
+/// of different calls don't wait for each other (see `AlignedDevice`).
+final class OperationLock: NSRecursiveLock, @unchecked Sendable {
+    weak var device: AlignedDevice?
+    private var depth = 0
+
+    override func lock() {
+        super.lock()
+        depth += 1
+        if depth == 1 { device?.beginOp() }
+    }
+
+    override func unlock() {
+        if depth == 1 { device?.endOp() }
+        depth -= 1
+        super.unlock()
     }
 }

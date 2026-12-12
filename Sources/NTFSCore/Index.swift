@@ -189,6 +189,13 @@ extension NTFSVolume {
     }
 
     private func lookup(_ dir: NTFSFile, units want: [UInt16], exact: Bool) throws -> DirEntry {
+        let e = try indexEntry(dir, units: want, exact: exact)
+        if e.fileName.namespace == 2, let long = try? longName(of: e, in: dir.record) { return long }
+        return e
+    }
+
+    /// The actual index key, before resolving a DOS alias to its long name.
+    func indexEntry(_ dir: NTFSFile, units want: [UInt16], exact: Bool) throws -> DirEntry {
         let info = try indexInfo(dir)
         var entries = info.rootEntries
         var depth = 0
@@ -199,8 +206,6 @@ extension NTFSVolume {
                 guard let fn = FileNameAttr(e.key) else { continue }
                 let c = exact ? compareNames(want, fn.name) : compareNamesIgnoringCase(want, fn.name)
                 if c == 0 {
-                    // Prefer the long name if this is the DOS alias of the same file.
-                    if fn.namespace == 2, let long = try? longName(of: e.reference, in: dir.record) { return long }
                     return DirEntry(reference: e.reference, fileName: fn)
                 }
                 if c < 0 { next = e.subnode; break }
@@ -212,12 +217,14 @@ extension NTFSVolume {
         }
     }
 
-    private func longName(of ref: UInt64, in parent: UInt64) throws -> DirEntry {
-        let f = try file(MFTRef.record(ref))
-        // The alias pairs with the Win32 name; a file with hard links may have other names here.
-        let here = f.fileNames.filter { $0.namespace != 2 && $0.parentRecord == parent }
-        guard let fn = here.first(where: { $0.namespace == 1 }) ?? here.first else { throw NTFSError.notFound }
-        return DirEntry(reference: ref, fileName: fn)
+    private func longName(of alias: DirEntry, in parent: UInt64) throws -> DirEntry {
+        let f = try file(alias.record)
+        // A stale DOS flag on a hard link must never redirect a removal to a different link.
+        let here = f.fileNames.filter { $0.parentRecord == parent }
+        guard f.reference == alias.reference, alias.fileName.parentRecord == parent,
+              here.contains(where: { $0.namespace == 2 && $0.name == alias.fileName.name }),
+              let fn = here.first(where: { $0.namespace == 1 }) else { throw NTFSError.notFound }
+        return DirEntry(reference: alias.reference, fileName: fn, viaAlias: true)
     }
 
     func compareNamesIgnoringCase(_ a: [UInt16], _ b: [UInt16]) -> Int {

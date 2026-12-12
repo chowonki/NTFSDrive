@@ -29,11 +29,14 @@ private func contents(_ v: NTFSVolume, _ dir: UInt64, _ name: String) throws -> 
     return try v.read(record: f.record, sequence: f.sequence, offset: 0, count: Int(f.size))
 }
 
-/// The link count in the record header must be the number of names, and the volume clean.
+/// The file must have `expected` links (names that are not DOS names), the link count in the
+/// record header must be the number of all its $FILE_NAMEs (DOS names included, as Windows
+/// keeps it), and the volume clean.
 private func verify(_ v: NTFSVolume, _ record: UInt64, links expected: Int, _ what: String) throws {
     let f = try v.file(record)
     let n = f.fileNames.filter { $0.namespace != 2 }.count
-    try expect(n == expected && Int(f.linkCount) == expected, "\(what): \(n) names, link count \(f.linkCount), expected \(expected)")
+    try expect(n == expected && f.links == expected && Int(f.linkCount) == f.fileNames.count,
+               "\(what): \(n) links of \(f.fileNames.count) names, link count \(f.linkCount), expected \(expected) links")
     try checkOpen(v, what)
 }
 
@@ -56,27 +59,110 @@ private func expectErrno(_ code: Int32, _ what: String, _ body: () throws -> Voi
 
 /// Turns the name `alias` of `file` (a link in `dir`, whose index is still in its root) into
 /// the DOS alias of the file's other name there, as Windows stores an 8.3 name: namespace 2 in
-/// the $FILE_NAME and in the index entry, and not counted as a link.
+/// the $FILE_NAME and in the index entry. The link count in the record header stays as it is:
+/// Windows counts every $FILE_NAME there, the DOS name too (a file with a Win32 name and a
+/// DOS name has 2).
 func makeDOSAlias(_ image: String, file: UInt64, dir: UInt64, alias: String) throws {
-    let raw = try RawImage(image)
-    let pattern = Array(alias.utf16).flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] }
-    func patch(_ b: inout [UInt8]) throws {
+    try setNamespace(image, file: file, dir: dir, name: alias, namespace: 2)
+}
+
+/// Sets the namespace of the name `name` of `file` in `dir` (whose index is still in its
+/// root): in the $FILE_NAME and in the index entry.
+func setNamespace(_ image: String, file: UInt64, dir: UInt64, name: String, namespace: UInt8) throws {
+    try patchNameHeader(image, record: file, name: name, namespace: namespace)
+    try patchNameHeader(image, record: dir, name: name, namespace: namespace)
+}
+
+/// Patches just the file's $FILE_NAME or just its copy in the resident index.
+private func patchNameHeader(_ image: String, record: UInt64, name: String, namespace: UInt8? = nil, length: UInt8? = nil) throws {
+    let pattern = Array(name.utf16).flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] }
+    try RawImage(image).editRecord(record) { b in
         var hits = 0
         var i = 0x43
         while i + pattern.count <= b.count {
-            if Array(b[i..<i + pattern.count]) == pattern, Int(b[i - 2]) == alias.utf16.count { b[i - 1] = 2; hits += 1 }
+            if Array(b[i..<i + pattern.count]) == pattern, Int(b[i - 2]) == name.utf16.count {
+                if let length { b[i - 2] = length }
+                if let namespace { b[i - 1] = namespace }
+                hits += 1
+            }
             i += 1
         }
-        guard hits == 1 else { throw TestFailure(description: "alias fixture: \(hits) matches for \(alias)") }
+        guard hits == 1 else { throw TestFailure(description: "namespace fixture: \(hits) matches for \(name)") }
     }
-    try raw.editRecord(file) { b in
-        try patch(&b)
-        b.setLE16(0x12, b.le16(0x12) - 1)
-    }
-    try raw.editRecord(dir) { b in try patch(&b) }
 }
 
 let hardLinkScenarios: [Scenario] = [
+    // The index and file must agree on the DOS alias and its long name. Neither
+    // deletion, rename nor replacement may free a record under a remaining alias.
+    Scenario(name: "hardlink_dos_index_mismatch") {
+        let base = try makeImage("hl_dos_index", size: 64 << 20)
+        let v = try openWritable(base)
+        let d = try mkdir(v, "d")
+        let long = "Long File Name.txt", alias = "LONGFI~1.TXT"
+        let f = try v.create(in: d, name: long, directory: false).record
+        try v.link(record: f, to: d, name: alias)
+        let replacement = try v.create(in: MFTRef.root, name: "other", directory: false).record
+        try v.finishWriting()
+        try makeDOSAlias(base, file: f, dir: d, alias: alias)
+        for (i, changed) in [long, alias].enumerated() {
+            let path = try copyImage(base, "hl_dos_bad_\(i)")
+            try patchNameHeader(path, record: d, name: changed, namespace: 0)
+            let w = try openWritable(path)
+            let r = try w.checkReport()
+            try expect(r.problems.contains { $0.contains("has namespace 0 in index") }, "missed \(changed): \(r.problems)")
+            for name in [long, alias] {
+                try expectErrno(EIO, "remove \(name)") { try w.remove(from: d, name: name) }
+                try expectErrno(EIO, "rename \(name)") { try w.rename(from: d, name: name, to: d, newName: "new", replace: false) }
+                try expectErrno(EIO, "replace \(name)") {
+                    try w.rename(from: MFTRef.root, name: "other", to: d, newName: name, replace: true)
+                }
+            }
+            try expect(try !w.isDirty && w.file(f).fileNames.count == 2 && entry(w, MFTRef.root, "other").record == replacement,
+                       "refused removal changed the volume")
+        }
+
+        // If both copies fail to decode, comparing just the parsed names to the
+        // parsed keys would still give one name, one key and a header count of two.
+        let path = try copyImage(base, "hl_dos_bad_length")
+        try patchNameHeader(path, record: f, name: alias, length: 255)
+        try patchNameHeader(path, record: d, name: alias, length: 255)
+        let w = try openWritable(path)
+        let r = try w.checkReport()
+        try expect(r.problems.contains("record \(f): malformed $FILE_NAME") &&
+                   r.problems.contains("dir \(d): malformed $FILE_NAME in index for record \(f)"), "missing names: \(r.problems)")
+        try expectErrno(EIO, "remove with missing alias") { try w.remove(from: d, name: long) }
+        try expectErrno(EIO, "rename with missing alias") { try w.rename(from: d, name: long, to: d, newName: "new", replace: false) }
+
+        // A valid lookup by the DOS alias still removes both names.
+        let clean = try openWritable(base)
+        try clean.remove(from: d, name: alias)
+        try expect(try names(clean, d).isEmpty, "a name was left behind")
+        try checkOpen(clean, "valid DOS alias removed")
+        return [base]
+    },
+
+    // A stale DOS flag must never redirect a request to the first Win32 hard link.
+    // Without a DOS alias, use the actual record namespace to remove a name.
+    Scenario(name: "hardlink_index_namespace") {
+        let path = try makeImage("hl_namespaces", size: 64 << 20)
+        let v = try openWritable(path)
+        let d = try mkdir(v, "d")
+        let f = try v.create(in: d, name: "first", directory: false).record
+        try v.link(record: f, to: d, name: "second")
+        try v.finishWriting()
+        try patchNameHeader(path, record: d, name: "second", namespace: 2)
+        let bad = try openWritable(path)
+        try expect(try !bad.checkReport().isClean, "stale DOS flag not reported")
+        try expectErrno(EIO, "stale DOS flag") { try bad.remove(from: d, name: "second") }
+        try patchNameHeader(path, record: d, name: "second", namespace: 0)
+        let w = try openWritable(path)
+        try expect(try w.checkReport().isClean, "ordinary link treated as an alias")
+        try w.remove(from: d, name: "second")
+        try expect(try names(w, d) == ["first"], "wrong link removed")
+        try verify(w, f, links: 1, "non-DOS removal")
+        return [path]
+    },
+
     // A second name in the same directory and a third in another: one file (same record), link
     // count 3, every name lists, resolves and reads the same data.
     Scenario(name: "hardlink_same_and_other_directory") {

@@ -231,7 +231,13 @@ extension NTFSVolume {
         let fn: FileNameAttr
         do {
             fn = try markLink(&ed)
-            try writeRecord(ed.record)
+            // The $R entry before the link it lists: interrupted in between, an entry without
+            // its link is left (harmless), never a link that $R doesn't list.
+            try reparseIndexAdd(tag: ReparseTag.symlink, reference: f.reference)
+            do { try writeRecord(ed.record) } catch {
+                try? reparseIndexRemove(reference: f.reference)
+                throw error
+            }
         } catch {
             // The record was not written: the clusters belong to nothing. (Afterwards they are
             // the link's, freed with it if the steps below fail.)
@@ -239,7 +245,6 @@ extension NTFSVolume {
             throw error
         }
         try indexUpdateKey(dir: dirRecord, reference: f.reference, fileName: fn)
-        try reparseIndexAdd(tag: ReparseTag.symlink, reference: f.reference)
     }
 
     /// Sets the reparse flags in $STANDARD_INFORMATION and $FILE_NAME (with the tag, as Windows
@@ -329,7 +334,7 @@ extension NTFSVolume {
 
     /// $R against the files with reparse points (`files`: reference → tag), its order, and its
     /// blocks against its $BITMAP.
-    func reparseIndexProblems(files: [UInt64: UInt32]) -> [String] {
+    func reparseIndexProblems(files: [UInt64: UInt32], leaks: inout [String]) -> [String] {
         guard let ext = try? file(MFTRef.extend), let e = try? lookup(ext, name: "$Reparse"), let f = try? file(e.record) else {
             return files.isEmpty ? [] : ["reparse points, but the volume has no $Extend\\$Reparse"]
         }
@@ -347,7 +352,12 @@ extension NTFSVolume {
                 if seen[ref] != tag { out.append("record \(MFTRef.record(ref)): reparse point (tag 0x\(String(tag, radix: 16))) missing from $Reparse:$R") }
             }
             for (ref, tag) in seen.sorted(by: { $0.key < $1.key }) where files[ref] != tag {
-                out.append("$Reparse:$R entry for record \(MFTRef.record(ref)) (tag 0x\(String(tag, radix: 16))) without such a reparse point")
+                // An entry for a file that is not (or no longer) such a reparse point: what an
+                // interrupted session leaves between listing a new link and writing it, or
+                // between removing a link and its entry. The entry names the file with its
+                // sequence number, so it can't be taken for a later file in the same record;
+                // at worst a tool listing reparse points finds nothing there.
+                leaks.append("$Reparse:$R entry for record \(MFTRef.record(ref)) (tag 0x\(String(tag, radix: 16))) without such a reparse point")
             }
             if let alloc = info.allocation, let bm = info.bitmap {
                 let used = Set(try viewIndexBlocks(info))
@@ -356,7 +366,10 @@ extension NTFSVolume {
                 let bits = try read(bm, offset: 0, count: Int(bm.size))
                 for i in 0..<blocks {
                     let marked = i >> 3 < bits.count && bits[i >> 3] & (1 << (i & 7)) != 0
-                    if marked != used.contains(Int64(i) * per) { out.append("$Reparse:$R block \(i) bitmap \(marked), used \(!marked)") }
+                    if marked != used.contains(Int64(i) * per) {
+                        let text = "$Reparse:$R block \(i) bitmap \(marked), used \(!marked)"
+                        if marked { leaks.append(text) } else { out.append(text) }
+                    }
                 }
             } else if info.rootHasChildren {
                 out.append("$Reparse:$R has sub-nodes but no index allocation")

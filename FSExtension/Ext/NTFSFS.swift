@@ -143,9 +143,11 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, FSMa
             do {
                 // Outside a mount there is no FSKit metadata cache to flush (see FSKitDevice).
                 let vol = try NTFSVolume(device: FSKitDevice(r, maintenance: true))
-                _ = try vol.list(try vol.file(MFTRef.root))
                 switch mode {
                 case .quick:
+                    // The full check walks the root itself and can also report problems in
+                    // other directories when this index is damaged.
+                    _ = try vol.list(try vol.file(MFTRef.root))
                     if !args.contains("-n"), let why = vol.writeBlocker() { task.logMessage("NTFS: 읽기 전용: \(Self.korean(why))") }
                 case .full, .repair:
                     task.logMessage("NTFS: \(Self.oneLine(vol.volumeName.isEmpty ? r.bsdName : vol.volumeName)) 검사 (MFT 레코드, 클러스터 비트맵, 디렉터리 인덱스, 링크 수)")
@@ -154,9 +156,15 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, FSMa
                     let mounted = Self.isMounted(r.bsdName)
                     let repair = vol.isDirty && !mounted ? vol.restoreWriteAccess(dryRun: mode != .repair) : nil
                     let report = try repair?.report ?? vol.checkReport()
+                    // First what kinds of findings there are and how many of each (one run on
+                    // a large disk must tell everything; the details below are capped).
+                    for line in Self.summaryLines(report) { task.logMessage(line) }
                     for p in report.problems.prefix(200) { task.logMessage("NTFS: \(Self.oneLine(p))") }
                     if report.problems.count > 200 { task.logMessage("NTFS: … 외 \(report.problems.count - 200)개") }
                     for p in report.leaks.prefix(50) { task.logMessage("NTFS: 참고(안전함, 공간만 차지): \(Self.oneLine(p))") }
+                    if report.leaks.count > 50 { task.logMessage("NTFS: 참고(안전함, 공간만 차지): … 외 \(report.leaks.count - 50)개") }
+                    for p in report.notes.prefix(20) { task.logMessage("NTFS: 참고(안전함): \(Self.oneLine(p))") }
+                    if report.notes.count > 20 { task.logMessage("NTFS: 참고(안전함): … 외 \(report.notes.count - 20)개") }
                     // Only where it matters: Windows leaves such entries itself (hard links).
                     if repair != nil, !report.staleEntries.isEmpty {
                         task.logMessage("NTFS: 참고(안전함): 폴더 목록에 적힌 크기·수정 시각이 실제와 다른 파일 \(report.staleEntries.count)개 (내용은 정상이고, \(repair?.outcome == .restored ? "바로잡았습니다" : "‘쓰기 다시 허용’ 때 바로잡습니다"))")
@@ -194,6 +202,21 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, FSMa
             task.didComplete(error: failure)
         }
         return progress
+    }
+
+    /// The summary lines of a check: each kind of problem with its count ("요약: … × N"), the
+    /// most frequent first, and the same for the harmless findings when there are more of them
+    /// than are listed. They come before the details and before the verdict.
+    static func summaryLines(_ report: CheckReport) -> [String] {
+        func lines(_ kinds: [(kind: String, count: Int)], _ head: String) -> [String] {
+            var out = kinds.prefix(60).map { "NTFS: \(head): \(oneLine($0.kind)) × \($0.count)" }
+            if kinds.count > 60 { out.append("NTFS: \(head): … 외 \(kinds.count - 60)종류") }
+            return out
+        }
+        var out = lines(report.problemKinds, "요약")
+        if report.leaks.count > 50 { out += lines(CheckReport.kinds(report.leaks), "요약(참고, 안전함)") }
+        if report.notes.count > 20 { out += lines(CheckReport.kinds(report.notes), "요약(참고, 안전함)") }
+        return out
     }
 
     /// What a check may do, from fsck's options. Anything that asks for a read-only or quick
@@ -525,9 +548,10 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         let ro = !dir && f.fileAttributes & FileAttr.readOnly != 0
         a.type = link ? .symlink : dir ? .directory : .file
         a.mode = link ? UInt32(S_IFLNK | 0o755) : dir ? UInt32(S_IFDIR | 0o755) : UInt32(S_IFREG | (ro ? 0o444 : 0o644))
-        // Hard links: the file's names (a Win32 name and its DOS alias count once).
+        // Hard links: the file's names (a Win32 name and its DOS alias count once). A file
+        // deleted while open has none left: 0, which is how programs tell.
         let names = f.fileNames.filter { $0.namespace != 2 }
-        a.linkCount = dir ? 2 : UInt32(max(1, names.count))
+        a.linkCount = dir ? 2 : UInt32(names.count)
         // A file reached through a name that is gone meanwhile (another link was removed or
         // renamed) reports a directory it still has a name in.
         let parent = names.isEmpty || names.contains { $0.parentRecord == parent } ? parent : names[0].parentRecord

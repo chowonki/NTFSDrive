@@ -230,7 +230,7 @@ let writeAccessScenarios: [Scenario] = [
     // Windows hibernated / Fast Startup: its memory image holds file system state. Refused with
     // that reason, whatever the check says.
     Scenario(name: "write_access_refused_when_hibernated") {
-        for tag in ["hibr", "WAKE"] {
+        for tag in ["hibr", "HIBR"] {
             let path = try interruptedImage("wa_hiber_\(tag)") { v in
                 let h = try v.create(in: MFTRef.root, name: "hiberfil.sys", directory: false)
                 try v.write(record: h.record, offset: 0, bytes: Array(tag.utf8) + [UInt8](repeating: 0, count: 8188))
@@ -243,7 +243,14 @@ let writeAccessScenarios: [Scenario] = [
             try v.write(record: h.record, offset: 0, bytes: [UInt8](repeating: 0, count: 8192))
         }
         try expect(try open(path).restoreWriteAccess().outcome == .restored, "inactive hiberfil.sys blocked the repair")
-        return [path]
+        // "wake": an image Windows already resumed from (left after a normal resume and a full
+        // shutdown). Not hibernated, as in ntfs-3g; an unfinished resume shows in $LogFile.
+        let woken = try interruptedImage("wa_hiber_wake") { v in
+            let h = try v.create(in: MFTRef.root, name: "hiberfil.sys", directory: false)
+            try v.write(record: h.record, offset: 0, bytes: Array("wake".utf8) + [UInt8](repeating: 0, count: 8188))
+        }
+        try expect(try open(woken).restoreWriteAccess().outcome == .restored, "a resumed-from (wake) hiberfil.sys blocked the repair")
+        return [path, woken]
     },
 
     // $LogFile: a chkdsk marker or unfinished Windows changes are refused as such; a journal

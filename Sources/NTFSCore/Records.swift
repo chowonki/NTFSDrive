@@ -107,8 +107,9 @@ struct RecordEditor {
     /// Length of the attribute record at `p`, nil when it is damaged (too short or running past
     /// the bytes in use) — the walks below stop there instead of looping or reading out of bounds.
     func attrLength(at p: Int) -> Int? {
+        guard p >= 0, bytesInUse <= b.count, p <= bytesInUse - 0x18 else { return nil }
         let len = Int(b.u32(p + 4))
-        guard len >= 0x18, p + len <= bytesInUse else { return nil }
+        guard len >= 0x18, len % 8 == 0, p + len <= bytesInUse else { return nil }
         let nameEnd = Int(b.u16(p + 10)) + 2 * Int(b[p + 9])
         return nameEnd <= len ? len : nil
     }
@@ -122,6 +123,10 @@ struct RecordEditor {
 
     /// Replaces `oldLength` bytes at `offset` with `bytes` (shifting the rest of the record).
     mutating func replace(at offset: Int, oldLength: Int, with bytes: [UInt8]) throws {
+        guard bytesAllocated <= b.count, bytesInUse <= bytesAllocated, offset >= Int(b.u16(0x14)),
+              oldLength >= 0, oldLength <= bytesInUse, offset <= bytesInUse - oldLength else {
+            throw NTFSError.corrupt("attribute bounds in record \(number)")
+        }
         let delta = bytes.count - oldLength
         guard bytesInUse + delta <= bytesAllocated else { throw NTFSError.noSpace }
         let tailStart = offset + oldLength
@@ -162,14 +167,15 @@ struct RecordEditor {
         try replace(at: offset, oldLength: len, with: [])
     }
 
-    /// Finds an attribute record by type/name (first fragment).
-    func find(_ type: UInt32, name: [UInt16] = []) -> Int? {
+    /// Use the listed instance when an extension may also hold an unlisted copy.
+    func find(_ type: UInt32, name: [UInt16] = [], instance: UInt16? = nil) -> Int? {
         var p = Int(b.u16(0x14))
         while p + 8 <= bytesInUse {
             let t = b.u32(p)
             if t == AttrType.end.rawValue { return nil }
             guard let len = attrLength(at: p) else { return nil }
-            if t == type, b.utf16(p + Int(b.u16(p + 10)), count: Int(b[p + 9])) == name { return p }
+            if t == type, instance == nil || instance == b.u16(p + 14),
+               b.utf16(p + Int(b.u16(p + 10)), count: Int(b[p + 9])) == name { return p }
             p += len
         }
         return nil
@@ -189,14 +195,13 @@ struct RecordEditor {
     }
 
     /// The value of a resident attribute record at `p`.
-    func residentValue(at p: Int) -> [UInt8] {
-        let vLen = Int(b.u32(p + 0x10)), vOfs = Int(b.u16(p + 0x14))
-        return Array(b[(p + vOfs)..<(p + vOfs + vLen)])
+    func residentValue(at p: Int) throws -> [UInt8] {
+        Array(b[try MFTRecord.residentRange(b, at: p, limit: bytesInUse)])
     }
 
     /// Replaces the value of a resident attribute (resizing it).
     mutating func setResidentValue(at p: Int, _ value: [UInt8]) throws {
-        let vOfs = Int(b.u16(p + 0x14))
+        let vOfs = try MFTRecord.residentRange(b, at: p, limit: bytesInUse).lowerBound - p
         let oldLen = Int(b.u32(p + 4))
         var attr = Array(b[p..<p + vOfs])
         let newLen = align8(vOfs + value.count)
@@ -207,9 +212,13 @@ struct RecordEditor {
     }
 
     /// Writes the value bytes of a resident attribute in place (same length).
-    mutating func patchResident(at p: Int, valueOffset: Int, _ bytes: [UInt8]) {
-        let vOfs = Int(b.u16(p + 0x14))
-        b.replaceSubrange((p + vOfs + valueOffset)..<(p + vOfs + valueOffset + bytes.count), with: bytes)
+    mutating func patchResident(at p: Int, valueOffset: Int, _ bytes: [UInt8]) throws {
+        let range = try MFTRecord.residentRange(b, at: p, limit: bytesInUse)
+        guard valueOffset >= 0, valueOffset <= range.count, bytes.count <= range.count - valueOffset else {
+            throw NTFSError.corrupt("resident patch outside value in record \(number)")
+        }
+        let start = range.lowerBound + valueOffset
+        b.replaceSubrange(start..<(start + bytes.count), with: bytes)
     }
 
     var record: MFTRecord { MFTRecord(number: number, bytes: b) }

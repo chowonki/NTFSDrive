@@ -8,6 +8,7 @@ import NTFSCore
 //   NTFSTEST_SKIP_NEWFS  set to skip the newfs_ntfsdrive scenario (it uses hdiutil images)
 
 struct TestFailure: Error, CustomStringConvertible { let description: String }
+struct TestSkipped: Error { let reason: String }
 
 func expect(_ condition: Bool, _ message: @autoclosure () throws -> String) throws {
     if !condition { throw TestFailure(description: try message()) }
@@ -50,7 +51,7 @@ var scenarios: [Scenario] = [
     },
     // newfs_ntfsdrive refusal cases and label handling (tools/newfs_test.sh, on hdiutil images).
     Scenario(name: "newfs_ntfsdrive") {
-        if ProcessInfo.processInfo.environment["NTFSTEST_SKIP_NEWFS"] != nil { print("  (skipped)"); return [] }
+        if ProcessInfo.processInfo.environment["NTFSTEST_SKIP_NEWFS"] != nil { throw TestSkipped(reason: "NTFSTEST_SKIP_NEWFS set") }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         p.arguments = [repoRoot.appendingPathComponent("tools/newfs_test.sh").path]
@@ -83,23 +84,35 @@ scenarios += linkCountScenarios   // LinkCount.swift: the header link count coun
 scenarios += checkRuleScenarios   // CheckRules.swift: states of Windows volumes the check must accept, and the damage beside them
 scenarios += review6Scenarios   // Review6.swift: leftovers of 1.0/1.1 (nameless record with count 1, files past $MFT's initialized size), links of an open deleted file, an alias beside two Win32 names
 scenarios += crashConsistencyScenarios   // CrashConsistency.swift: crash images of every operation must check clean
+scenarios += indexSafetyScenarios
+scenarios += recordSafetyScenarios
+scenarios += writerSafetyScenarios
 if let code = robustnessChildMain() { exit(code) }   // a crash-isolated child operation
 if ProcessInfo.processInfo.environment["NTFSTEST_CRASH_PERF"] != nil { setvbuf(stdout, nil, _IOLBF, 0); exit(crashPerfMain()) }
 if let mode = ProcessInfo.processInfo.environment["NTFSTEST_CRASH"] { setvbuf(stdout, nil, _IOLBF, 0); exit(crashConsistencyMain(long: mode == "long")) }
 
 setvbuf(stdout, nil, _IOLBF, 0)   // keep order with the output of child processes
 let selected = Set(CommandLine.arguments.dropFirst())
+let unknown = selected.subtracting(scenarios.map(\.name))
+if !unknown.isEmpty {
+    print("Unknown scenario(s): " + unknown.sorted().joined(separator: ", "))
+    exit(2)
+}
 try? FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
-var failed = 0
+var passed = 0, skipped = 0, failed = 0
 for scenario in scenarios where selected.isEmpty || selected.contains(scenario.name) {
     do {
         for image in try scenario.run() { try checkImage(image) }
+        passed += 1
         print("PASS \(scenario.name)")
+    } catch let skip as TestSkipped {
+        skipped += 1
+        print("SKIP \(scenario.name): \(skip.reason)")
     } catch {
         failed += 1
         print("FAIL \(scenario.name): \(error)")
     }
 }
 try? FileManager.default.removeItem(at: workDir)
-print(failed == 0 ? "all scenarios passed" : "\(failed) scenario(s) failed")
+print("scenarios: \(passed) passed, \(skipped) skipped, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

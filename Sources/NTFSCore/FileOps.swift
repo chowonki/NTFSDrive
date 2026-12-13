@@ -265,7 +265,7 @@ extension NTFSVolume {
     private func setResidentData(_ f: NTFSFile, _ d: Attribute, _ v: [UInt8]) throws {
         let frag = d.fragments[0]
         var ed = RecordEditor(try readRecord(frag.record))
-        guard let p = ed.find(AttrType.data.rawValue) else { throw NTFSError.corrupt("$DATA") }
+        guard let p = ed.find(AttrType.data.rawValue, instance: frag.instance) else { throw NTFSError.corrupt("$DATA") }
         try ed.setResidentValue(at: p, v)
         try writeRecord(ed.record)
     }
@@ -308,7 +308,7 @@ extension NTFSVolume {
             /// The record with $DATA switched over (same instance, so an attribute list stays valid).
             func switched() throws -> RecordEditor {
                 var ed = RecordEditor(try readRecord(frag.record))
-                guard let at = ed.find(AttrType.data.rawValue) else { throw NTFSError.corrupt("$DATA") }
+                guard let at = ed.find(AttrType.data.rawValue, instance: frag.instance) else { throw NTFSError.corrupt("$DATA") }
                 let attr = AttrEncode.nonResident(type: AttrType.data.rawValue, name: [], runs: runs, lowestVCN: 0,
                                                   highestVCN: Int64(clusters) - 1, allocatedSize: UInt64(padded),
                                                   dataSize: dataSize, initializedSize: UInt64(contents.count),
@@ -353,8 +353,8 @@ extension NTFSVolume {
         body(&v)
         let frag = si.fragments[0]
         var ed = RecordEditor(try readRecord(frag.record))
-        guard let p = ed.find(AttrType.standardInformation.rawValue) else { throw NTFSError.corrupt("$STANDARD_INFORMATION") }
-        ed.patchResident(at: p, valueOffset: 0, v)
+        guard let p = ed.find(AttrType.standardInformation.rawValue, instance: frag.instance) else { throw NTFSError.corrupt("$STANDARD_INFORMATION") }
+        try ed.patchResident(at: p, valueOffset: 0, v)
         try writeRecord(ed.record, unordered: unordered)
         pendingDirUpdates.insert(record)
     }
@@ -400,7 +400,12 @@ extension NTFSVolume {
         pendingDirUpdates.removeAll()
         for rec in pending {
             guard let f = try? file(rec), let si = f.standardInfo, si.count >= 0x24 else { continue }
-            for fn in f.fileNames {
+            // Use the listed fragment and its exact offset. Searching the raw extension
+            // record by name could select an unlisted copy from an interrupted change.
+            for a in f.attributes where a.type == AttrType.fileName.rawValue {
+                guard !a.nonResident, let fragment = a.fragments.first, let fn = FileNameAttr(a.value) else {
+                    throw NTFSError.corrupt("$FILE_NAME in record \(rec)")
+                }
                 var n = fn
                 n.created = si.u64(0); n.modified = si.u64(8); n.mftChanged = si.u64(0x10); n.accessed = si.u64(0x18)
                 n.fileAttributes = (si.u32(0x20) & ~FileAttr.directory) | (f.isDirectory ? FileAttr.directory : 0)
@@ -410,23 +415,13 @@ extension NTFSVolume {
                 }
                 // Every name of the file (hard links): each one's copy in the record and in its
                 // directory's index entry. A copy that is already current is not rewritten.
-                if n.encoded() != fn.encoded() { try replaceFileName(f, old: fn, new: n) }
+                let value = n.encoded()
+                if value != fn.encoded() {
+                    var ed = RecordEditor(try readRecord(fragment.record))
+                    try ed.patchResident(at: fragment.offset, valueOffset: 0, value)
+                    try writeRecord(ed.record, unordered: true)
+                }
                 try? indexUpdateKey(dir: fn.parentRecord, reference: f.reference, fileName: n)
-            }
-        }
-    }
-
-    /// Replaces a $FILE_NAME value in the file's record (matched by parent and name).
-    private func replaceFileName(_ f: NTFSFile, old: FileNameAttr, new: FileNameAttr) throws {
-        for rec in [f.record] + f.extensionRecords {
-            var ed = RecordEditor(try readRecord(rec))
-            for p in ed.all(AttrType.fileName.rawValue) {
-                guard let cur = FileNameAttr(ed.residentValue(at: p)),
-                      cur.parentRecord == old.parentRecord, cur.name == old.name, cur.namespace == old.namespace else { continue }
-                try ed.setResidentValue(at: p, new.encoded())
-                // Same name, same length: only the copied times, sizes and attributes change.
-                try writeRecord(ed.record, unordered: true)
-                return
             }
         }
     }
@@ -492,7 +487,7 @@ extension NTFSVolume {
         }
         try releaseRecords([f.record] + own)
         pendingDirUpdates.remove(f.record)
-        if f.attribute(.reparsePoint) != nil { try reparseIndexRemove(reference: f.reference) }
+        if f.attribute(.reparsePoint) != nil { try reparseIndexRemove(reference: f.reference, tag: f.reparseTag) }
         for a in f.attributes where a.nonResident { try freeClusters(a.runs) }
     }
 
@@ -576,7 +571,7 @@ extension NTFSVolume {
         for rec in [f.record] + rs.extensions {
             var ed = rs.eds[rec]!
             for p in ed.all(AttrType.fileName.rawValue).reversed() {
-                guard let cur = FileNameAttr(ed.residentValue(at: p)) else { continue }
+                guard let cur = FileNameAttr(try ed.residentValue(at: p)) else { continue }
                 if names.contains(where: { $0.name == cur.name && $0.parentRecord == cur.parentRecord && $0.namespace == cur.namespace }) {
                     try ed.remove(at: p)
                 }
@@ -624,7 +619,7 @@ extension NTFSVolume {
         func deficit() throws -> Int {
             var ed = RecordEditor(try readRecord(record))
             for p in ed.all(AttrType.fileName.rawValue).reversed() {
-                guard let cur = FileNameAttr(ed.residentValue(at: p)) else { continue }
+                guard let cur = FileNameAttr(try ed.residentValue(at: p)) else { continue }
                 if removing.contains(where: { $0.name == cur.name && $0.parentRecord == cur.parentRecord && $0.namespace == cur.namespace }) {
                     try ed.remove(at: p)
                 }
@@ -875,7 +870,7 @@ extension NTFSVolume {
         for rec in [g.record] + rs.extensions {
             var x = rs.eds[rec]!
             for p in x.all(AttrType.fileName.rawValue).reversed() {
-                guard let cur = FileNameAttr(x.residentValue(at: p)) else { continue }
+                guard let cur = FileNameAttr(try x.residentValue(at: p)) else { continue }
                 if old.contains(where: { $0.name == cur.name && $0.parentRecord == cur.parentRecord && $0.namespace == cur.namespace }) {
                     try x.remove(at: p)
                 }

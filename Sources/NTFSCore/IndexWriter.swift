@@ -43,7 +43,7 @@ extension NTFSVolume {
 
     /// `previousUSN`: the update sequence number of what the block's place holds now; the new
     /// block gets the next one, so a write torn inside the block fails its fixups.
-    private func encodeBlock(vcn: Int64, entries: [IndexEntry], blockSize: Int, previousUSN: UInt16) -> [UInt8] {
+    private func encodeBlock(vcn: Int64, entries: [IndexEntry], blockSize: Int, previousUSN: UInt16) throws -> [UInt8] {
         var b = [UInt8].zeros(blockSize)
         b.replaceSubrange(0..<4, with: Array("INDX".utf8))
         let usaCount = blockSize / 512 + 1
@@ -54,7 +54,8 @@ extension NTFSVolume {
         let eo = blockEntriesOffset(blockSize)
         var p = eo
         for e in entries {
-            let enc = e.encoded()
+            guard e.encodedLength <= blockSize - p else { throw NTFSError.corrupt("index entries exceed INDX block") }
+            let enc = try e.encoded()
             b.replaceSubrange(p..<p + enc.count, with: enc)
             p += enc.count
         }
@@ -73,12 +74,6 @@ extension NTFSVolume {
         guard let b = try? dev.read(at: diskOffset, count: 512), Array(b[0..<4]) == Array("INDX".utf8) else { return 1 }
         let ofs = Int(b.u16(4))
         return ofs >= 0x28 && ofs + 2 <= b.count ? b.u16(ofs) : 1
-    }
-
-    private func storedUSN(_ info: IndexInfo, vcn: Int64) -> UInt16 {
-        guard let alloc = info.allocation,
-              let d = extents(alloc, offset: UInt64(vcn) * UInt64(info.vcnSize), count: 512).first?.disk else { return 1 }
-        return storedUSN(diskOffset: d)
     }
 
     /// `unordered`: only entry keys' values changed (see `AlignedDevice.writeDeferred`).
@@ -103,22 +98,26 @@ extension NTFSVolume {
         guard let alloc = info.allocation else { throw NTFSError.corrupt("no $INDEX_ALLOCATION") }
         var parts: [(UInt64, [UInt8])] = []
         for (vcn, entries) in blocks {
-            let b = encodeBlock(vcn: vcn, entries: entries, blockSize: info.blockSize, previousUSN: storedUSN(info, vcn: vcn))
+            let offset = try info.blockOffset(vcn)
+            let ranges = extents(alloc, offset: offset, count: info.blockSize)
+            guard let disk = ranges.first?.disk else { throw NTFSError.corrupt("unallocated INDX block") }
+            let b = try encodeBlock(vcn: vcn, entries: entries, blockSize: info.blockSize, previousUSN: storedUSN(diskOffset: disk))
             var p = 0
-            for e in extents(alloc, offset: UInt64(vcn) * UInt64(info.vcnSize), count: b.count) {
+            for e in ranges {
                 guard let disk = e.disk else { throw NTFSError.corrupt("write into unallocated range") }
                 parts.append((disk, Array(b[p..<p + e.length])))
                 p += e.length
             }
+            guard p == b.count else { throw NTFSError.corrupt("incomplete INDX block mapping") }
         }
         try dev.writeDeferredUnit(parts, unordered: unordered, group: dir, independent: fresh)
     }
 
     /// The value of $INDEX_ROOT holding `entries`.
-    private func rootValue(_ info: IndexInfo, _ entries: [IndexEntry]) -> [UInt8] {
+    private func rootValue(_ info: IndexInfo, _ entries: [IndexEntry]) throws -> [UInt8] {
         var v = Array(info.root.value[0..<0x10])
         var body: [UInt8] = []
-        for e in entries { body += e.encoded() }
+        for e in entries { body += try e.encoded() }
         var hdr = [UInt8].zeros(0x10)
         hdr.put32(0, 0x10)
         hdr.put32(4, UInt32(0x10 + body.count))
@@ -141,7 +140,7 @@ extension NTFSVolume {
     private func writeRootNow(_ dir: UInt64, entries: [IndexEntry]) throws {
         let d = try file(dir)
         let info = try indexInfo(d)
-        let v = rootValue(info, entries)
+        let v = try rootValue(info, entries)
         let frag = info.root.fragments[0]
         var ed = RecordEditor(try readRecord(frag.record))
         guard let p = ed.find(AttrType.indexRoot.rawValue, name: Self.i30) else { throw NTFSError.corrupt("$INDEX_ROOT") }
@@ -309,7 +308,8 @@ extension NTFSVolume {
         full[leafLevel].entries.remove(at: full[leafLevel].index)
         full[level].entries[i] = IndexEntry(reference: moving.reference, flags: 1, key: moving.key, subnode: leftChild)
         let leafEmpty = isEmptyNode(full[leafLevel].entries)
-        if moving.encodedLength <= target.encodedLength {
+        // The promoted key also needs its child pointer, absent in the leaf.
+        if full[level].entries[i].encodedLength <= target.encodedLength {
             // Same size or smaller: fits where the old entry was.
             try writeNode(dir, full[leafLevel])
             for l in (level + 1)..<leafLevel { try writeNode(dir, full[l]) }
@@ -421,7 +421,7 @@ extension NTFSVolume {
         let info = try indexInfo(d)
         if let alloc = info.allocation {
             for vcn in vcns {
-                for e in extents(alloc, offset: UInt64(vcn) * UInt64(info.vcnSize), count: info.blockSize) {
+                for e in extents(alloc, offset: try info.blockOffset(vcn), count: info.blockSize) {
                     if let disk = e.disk { out.append((disk, e.length)) }
                 }
             }
@@ -849,7 +849,7 @@ extension NTFSVolume {
     private func rebuild(_ dir: UInt64, entries: [IndexEntry], reserve: Int = 0, slack: Bool = true) throws {
         // The new nodes hold every entry, as earlier changes still on their way left them.
         dev.awaitGroups([dir])
-        var info = try indexInfo(try file(dir))
+        let info = try indexInfo(try file(dir))
         if info.allocation == nil {
             let size = entries.reduce(0) { $0 + $1.encodedLength } + Self.endEntry(nil).encodedLength
             if try reserve == 0 || size <= rootCapacity(dir) - reserve {
@@ -928,8 +928,12 @@ extension NTFSVolume {
         if fresh {
             // New blocks for the whole tree, written before the root switches over to them;
             // the old blocks are freed after (see `AlignedDevice`).
-            let before = try info.bitmap.map { try read($0, offset: 0, count: Int($0.size)) } ?? []
             let got = try allocateIndexBlocks(dir, count: nodes.count)
+            // Allocation may sync pending frees, and the bitmap may have moved or grown.
+            // Only blocks still marked used now and absent from the new tree can be retired.
+            guard let bm = try indexInfo(try file(dir)).bitmap else { throw NTFSError.corrupt("index without $BITMAP") }
+            let used = try read(bm, offset: 0, count: Int(bm.size))
+            let keep = Set(got)
             func real(_ v: Int64?) -> Int64? { v.map { $0 < 0 ? got[Int(-$0) - 1] : $0 } }
             func mapped(_ es: [IndexEntry]) -> [IndexEntry] {
                 es.map { e in var e = e; e.subnode = real(e.subnode); return e }
@@ -938,9 +942,9 @@ extension NTFSVolume {
             try writeBlocksNow(dir, nodes.map { (real($0.vcn)!, mapped($0.entries)) }, fresh: true)
             try writeRoot(dir, entries: mapped(items + [Self.endEntry(lastPtr)]))
             var old: [Int64] = []
-            for i in 0..<before.count * 8 where before[i >> 3] & (1 << (i & 7)) != 0 {
+            for i in 0..<used.count * 8 where used[i >> 3] & (1 << (i & 7)) != 0 {
                 let v = Int64(i) * vcnsPerBlock
-                if !got.contains(v) { old.append(v) }
+                if !keep.contains(v) { old.append(v) }
             }
             try freeIndexBlocks(dir, old)
             return
@@ -996,7 +1000,7 @@ extension NTFSVolume {
             }
             var buf: [UInt8] = []
             buf.reserveCapacity(clusters * cs)
-            for n in nodes { buf += encodeBlock(vcn: n.vcn, entries: n.entries, blockSize: bs, previousUSN: storedUSN(diskOffset: disk(buf.count))) }
+            for n in nodes { buf += try encodeBlock(vcn: n.vcn, entries: n.entries, blockSize: bs, previousUSN: storedUSN(diskOffset: disk(buf.count))) }
             buf += [UInt8](repeating: 0, count: clusters * cs - buf.count)
             var ed = RecordEditor(try readRecord(dir))
             guard let p = ed.find(AttrType.indexRoot.rawValue, name: Self.i30) else { throw NTFSError.corrupt("$INDEX_ROOT") }

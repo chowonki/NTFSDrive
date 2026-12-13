@@ -571,7 +571,9 @@ let wofScenarios: [Scenario] = [
     // WIM chunks are compressed like WOF chunks (32 KiB each), and the archive records the
     // SHA-1 of every file.
     Scenario(name: "wof_codecs_windows_wim") {
-        guard let spec = ProcessInfo.processInfo.environment["NTFSTEST_WIM"] else { print("  (skipped: NTFSTEST_WIM not set)"); return [] }
+        guard let spec = ProcessInfo.processInfo.environment["NTFSTEST_WIM"] else {
+            throw TestSkipped(reason: "NTFSTEST_WIM not set")
+        }
         var file = spec
         var base: UInt64 = 0
         if let at = spec.lastIndex(of: "@"), let n = UInt64(spec[spec.index(after: at)...]) { file = String(spec[..<at]); base = n }

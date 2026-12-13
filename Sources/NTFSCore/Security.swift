@@ -86,7 +86,7 @@ extension NTFSVolume {
         while p + 16 <= end {
             let dataOfs = Int(b.u16(p)), dataLen = Int(b.u16(p + 2))
             let len = Int(b.u16(p + 8)), keyLen = Int(b.u16(p + 10)), flags = b.u16(p + 12)
-            guard len >= 16, p + len <= end else { throw NTFSError.corrupt("view index entry") }
+            guard len >= 16, len % 8 == 0, p + len <= end else { throw NTFSError.corrupt("view index entry") }
             let last = flags & 2 != 0
             var e = ViewIndexEntry(raw: Array(b[p..<p + len]), key: [], data: [], subnode: nil, isLast: last)
             if flags & 1 != 0 {
@@ -94,7 +94,8 @@ extension NTFSVolume {
                 e.subnode = Int64(bitPattern: b.u64(p + len - 8))
             }
             if !last {
-                guard 16 + keyLen <= len, dataOfs >= 16 + keyLen, dataOfs + dataLen <= len else {
+                let bodyEnd = len - (e.subnode == nil ? 0 : 8)
+                guard dataOfs >= 16 + keyLen, dataOfs + dataLen <= bodyEnd else {
                     throw NTFSError.corrupt("view index entry")
                 }
                 e.key = Array(b[(p + 16)..<(p + 16 + keyLen)])

@@ -2,6 +2,7 @@ import AppKit
 import DiskArbitration
 import Foundation
 import FSKit
+import IOKit
 import Security
 
 /// One NTFS partition as Disk Arbitration describes it.
@@ -79,6 +80,14 @@ final class DiskStore: ObservableObject {
 
     private let session: DASession
     private var raw: [String: DADisk] = [:]
+    // Only remove the empty folders we created. Never descend into a mount point.
+    private var mountFolders: [String: URL] = [:]
+
+    private func releaseMountFolder(_ bsd: String) {
+        if let folder = mountFolders[bsd], rmdir(folder.path) == 0 || errno == ENOENT {
+            mountFolders[bsd] = nil
+        }
+    }
 
     init() {
         session = DASessionCreate(kCFAllocatorDefault)!
@@ -110,7 +119,11 @@ final class DiskStore: ObservableObject {
         }
         raw[bsd] = disk
         if let i = disks.firstIndex(where: { $0.bsdName == bsd }) {
-            if disks[i].mountURL == d.mountURL { d.isReadOnly = disks[i].isReadOnly; d.writeBlock = disks[i].writeBlock; d.freeBytes = disks[i].freeBytes }
+            if disks[i].mountURL == d.mountURL, disks[i].driver == d.driver {
+                d.isReadOnly = disks[i].isReadOnly; d.writeBlock = disks[i].writeBlock; d.freeBytes = disks[i].freeBytes
+            } else if disks[i].mountURL != nil {
+                releaseMountFolder(bsd)
+            }
             disks[i] = d
         } else {
             disks.append(d)
@@ -125,6 +138,7 @@ final class DiskStore: ObservableObject {
     private func remove(_ disk: DADisk) {
         guard let bsd = DADiskGetBSDName(disk).map({ String(cString: $0) }) else { return }
         raw[bsd] = nil
+        releaseMountFolder(bsd)
         disks.removeAll { $0.bsdName == bsd }
         busy.remove(bsd)
     }
@@ -206,7 +220,9 @@ final class DiskStore: ObservableObject {
             let enabled: Bool? = await withCheckedContinuation { cont in
                 FSClient.shared.fetchInstalledExtensions { ids, error in
                     guard error == nil, let ids else { return cont.resume(returning: nil) }
-                    cont.resume(returning: ids.first { $0.bundleIdentifier == Self.extensionID }?.isEnabled ?? false)
+                    // A client with limited module visibility can get a partial list.
+                    // An explicit disabled state still takes precedence over pluginkit.
+                    cont.resume(returning: ids.first { $0.bundleIdentifier == Self.extensionID }?.isEnabled)
                 }
             }
             let out = (try? Self.run("/usr/bin/pluginkit", ["-m", "-A", "-i", Self.extensionID]).output) ?? ""
@@ -269,11 +285,81 @@ final class DiskStore: ObservableObject {
         }
     }
 
-    /// Mounted again through NTFS Drive (for volumes another driver mounted read-only).
+    /// A BSD name can be reassigned after removal, including during an unmount.
+    private static func mediaID(_ disk: DADisk) -> UInt64? {
+        let service = DADiskCopyIOMedia(disk)
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        var id: UInt64 = 0
+        return IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS ? id : nil
+    }
+
+    /// DADiskMount leaves the driver choice to Disk Arbitration. Only the explicit
+    /// "NTFS Drive로 연결" action requests the FSKit module by name.
     func remount(_ d: NTFSDisk) {
-        guard !isWorking(d) else { return }
-        guard d.isMounted else { return mount(d) }
-        unmount(d) { [weak self] ok in if ok { self?.mount(d) } }
+        guard !isWorking(d), let disk = raw[d.bsdName] else { return }
+        guard extensionState == .enabled else {
+            alert = "파일 시스템 확장에서 NTFS Drive가 켜져 있는지 확인하세요."
+            refreshExtensionState()
+            return
+        }
+        guard let id = Self.mediaID(disk) else { alert = "선택한 디스크를 확인할 수 없습니다."; return }
+        let connect: (Bool) -> Void = { [weak self] ok in
+            guard ok, let self else { return }
+            self.busy.insert(d.bsdName)
+            Task { await self.mountWithExtension(d, mediaID: id) }
+        }
+        if d.isMounted { unmount(d, completion: connect) } else { connect(true) }
+    }
+
+    private func mountWithExtension(_ d: NTFSDisk, mediaID: UInt64) async {
+        let bsd = d.bsdName
+        defer { busy.remove(bsd) }
+        func currentDisk() -> DADisk? {
+            guard let disk = DADiskCreateFromBSDName(nil, session, bsd),
+                  Self.mediaID(disk) == mediaID else { return nil }
+            return disk
+        }
+        guard let disk = currentDisk(), let before = Self.describe(disk, bsd: bsd),
+              before.size == d.size, !before.isMounted else {
+            alert = "디스크가 바뀌었거나 이미 연결되어 다시 연결하지 않았습니다."
+            return
+        }
+        do {
+            // A unique user-owned directory avoids an administrator prompt for /Volumes.
+            // Never use the on-disk label as a path or a shell argument.
+            let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                   appropriateFor: nil, create: true)
+            let folder = base.appendingPathComponent("NTFS Drive/Volumes/\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            defer { if mountFolders[bsd] != folder { _ = rmdir(folder.path) } }
+            let result = try await Task.detached {
+                try Self.run("/sbin/mount", ["-F", "-k", "-t", Self.fsShortName, "-o", "nosuid,nodev",
+                                             "/dev/\(bsd)", folder.path])
+            }.value
+            guard result.status == 0 else {
+                alert = "‘\(d.displayName)’을 NTFS Drive로 연결하지 못했습니다.\n\(result.output.trimmingCharacters(in: .whitespacesAndNewlines))"
+                return
+            }
+            mountFolders[bsd] = folder
+            // A successful process exit (or an NTFS probe) alone does not identify the
+            // mounted driver. Allow Disk Arbitration time to publish the actual mount.
+            for _ in 0..<20 {
+                guard let current = currentDisk() else { break }
+                if let mounted = Self.describe(current, bsd: bsd), let url = mounted.mountURL {
+                    update(current)
+                    if mounted.driver == .ours, url.standardizedFileURL.path == folder.standardizedFileURL.path {
+                        return
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            releaseMountFolder(bsd)
+            alert = "‘\(d.displayName)’이 NTFS Drive로 연결됐는지 확인할 수 없습니다. 연결 상태와 파일 시스템 확장 설정을 확인하세요."
+        } catch {
+            alert = "‘\(d.displayName)’을 연결하지 못했습니다.\n\(error.localizedDescription)"
+        }
     }
 
     struct CheckResult: Identifiable {

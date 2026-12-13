@@ -111,7 +111,7 @@ extension NTFSVolume {
     /// The entries of the $ATTRIBUTE_LIST in a base record (nil when it has none).
     func attributeList(of base: RecordEditor) throws -> (entries: [AttrListEntry], complete: Bool)? {
         guard let p = base.find(AttrType.attributeList.rawValue) else { return nil }
-        if base.b[p + 8] == 0 { return AttrListEntry.parse(base.residentValue(at: p)) }
+        if base.b[p + 8] == 0 { return AttrListEntry.parse(try base.residentValue(at: p)) }
         guard let rec = try MFTRecord(number: base.number, bytes: base.b).attributes()
             .first(where: { $0.type == AttrType.attributeList.rawValue }) else { return nil }
         let a = Self.merge([rec])
@@ -125,13 +125,37 @@ extension NTFSVolume {
         let base = RecordEditor(try readRecord(baseNo))
         var rs = FileRecords(base: baseNo, eds: [baseNo: base], extensions: [], originals: [baseNo: base.b])
         guard let list = try attributeList(of: base) else { return rs }
-        for e in list.entries where e.record != baseNo && rs.eds[e.record] == nil {
-            let r = try readRecord(e.record)
-            // Only records that really belong to this file are edited (or freed).
-            guard r.inUse, r.isExtension, r.baseRecord == baseNo else { continue }
-            rs.eds[e.record] = RecordEditor(r)
-            rs.originals[e.record] = r.bytes
-            rs.extensions.append(e.record)
+        guard list.complete else { throw NTFSError.corrupt("attribute list in record \(baseNo)") }
+        var listed: [UInt64: [UInt16: AttrListEntry]] = [:]
+        for e in list.entries where e.record != baseNo {
+            if listed[e.record] == nil { rs.extensions.append(e.record) }
+            guard listed[e.record, default: [:]].updateValue(e, forKey: e.instance) == nil else {
+                throw NTFSError.corrupt("duplicate attribute list entry in record \(baseNo)")
+            }
+        }
+        for n in rs.extensions {
+            let r = try readRecord(n)
+            guard r.inUse, r.isExtension, r.baseRecord == baseNo else {
+                throw NTFSError.corrupt("record \(n) is not an extension of \(baseNo)")
+            }
+            var ed = RecordEditor(r)
+            var remaining = listed[n]!
+            // A crash can leave attributes in an extension after the base record has
+            // stopped listing them. Trim only the editor, keeping the disk original for
+            // write ordering. Never reclaim clusters from an unlisted runlist here.
+            for h in ed.attributeHeaders().reversed() {
+                guard let e = remaining.removeValue(forKey: h.instance) else {
+                    try ed.remove(at: h.offset)
+                    continue
+                }
+                guard MFTRef.sequence(e.reference) == r.sequence, e.type == h.type,
+                      e.name == h.name, e.lowestVCN == h.lowestVCN else {
+                    throw NTFSError.corrupt("attribute list mismatch in record \(n)")
+                }
+            }
+            guard remaining.isEmpty else { throw NTFSError.corrupt("missing listed attribute in record \(n)") }
+            rs.eds[n] = ed
+            rs.originals[n] = r.bytes
         }
         return rs
     }
@@ -301,14 +325,13 @@ extension NTFSVolume {
 
     /// Writes an edited base record: directly when the file has no attribute list, otherwise
     /// together with its list (rebuilt, as attributes may have been added or removed).
-    func commitBaseRecord(_ ed: RecordEditor, extensions: [UInt64: RecordEditor] = [:]) throws {
+    func commitBaseRecord(_ ed: RecordEditor) throws {
         let onDisk = try readRecord(ed.number)
-        if extensions.isEmpty, RecordEditor(onDisk).find(AttrType.attributeList.rawValue) == nil {
+        if RecordEditor(onDisk).find(AttrType.attributeList.rawValue) == nil {
             return try writeRecord(ed.record)
         }
         var rs = try loadRecords(ed.number)
         rs.eds[ed.number] = ed
-        for (n, e) in extensions where rs.eds[n] != nil { rs.eds[n] = e }
         try commitRecords(&rs)
     }
 

@@ -39,6 +39,10 @@ extension NTFSVolume {
         for h in hs where !seen.insert(h.instance).inserted {
             out.append("record \(r.number): attribute instance \(h.instance) used twice")
         }
+        // file() opens one list, so a second list is visible only in the raw header walk.
+        if hs.filter({ $0.type == AttrType.attributeList.rawValue }).count > 1 {
+            out.append("record \(r.number): duplicate $ATTRIBUTE_LIST")
+        }
         return out
     }
 
@@ -68,6 +72,11 @@ extension NTFSVolume {
         let initialized = Int(min(mftData.dataSize, mftData.initializedSize, mappedBytes(mftData))) / recordSize
         if !mftSizesValid { problems.append("$MFT has invalid record boundaries") }
         guard let mftBm = try file(MFTRef.mft).attribute(.bitmap) else { return CheckReport(problems: ["$MFT has no bitmap"], leaks: []) }
+        if !mftBitmapCoversInitialized(mftBm) { problems.append("$MFT bitmap too short for initialized records") }
+        let volumeInfo = try file(MFTRef.volume).attribute(.volumeInformation)
+        if volumeInfo?.nonResident != false || (volumeInfo?.value.count ?? 0) < 12 {
+            problems.append("$Volume has missing or invalid $VOLUME_INFORMATION")
+        }
         // Count ordinary owners first. $BadClus:$Bad reserves space and may overlap one
         // ordinary owner, but must never hide a collision between two ordinary owners.
         var badRuns: [Run]?
@@ -119,6 +128,14 @@ extension NTFSVolume {
             if f.hasAttributeList {
                 problems += attributeListProblems(UInt64(n), leaks: &leaks)
                 for e in f.extensionRecords { listed[e] = UInt64(n) }
+            }
+            // Check logical attributes after merging their non-resident fragments and
+            // excluding unlisted remnants. Hard links legitimately repeat $FILE_NAME.
+            var seenAttributes: [UInt32: Set<[UInt16]>] = [:]
+            for a in f.attributes where a.type != AttrType.fileName.rawValue {
+                if !seenAttributes[a.type, default: []].insert(a.name).inserted {
+                    problems.append("record \(n): duplicate attribute 0x\(String(a.type, radix: 16)) \"\(a.nameString)\"")
+                }
             }
             for a in f.attributes where a.nonResident { problems += fragmentProblems(UInt64(n), a) }
             for a in f.attributes where a.nonResident {
@@ -529,7 +546,9 @@ extension NTFSVolume {
             "\(type)/\(String(utf16Units: name))/\(vcn)/\(rec)/\(inst)"
         }
         var listedKeys = Set<String>()
-        for e in entries { listedKeys.insert(key(e.type, e.name, e.lowestVCN, e.record, e.instance)) }
+        for e in entries where !listedKeys.insert(key(e.type, e.name, e.lowestVCN, e.record, e.instance)).inserted {
+            out.append("record \(n): duplicate attribute list entry for record \(e.record) instance \(e.instance)")
+        }
         var present = Set<String>()
         var records: [UInt64] = [n]
         for e in entries where !records.contains(e.record) { records.append(e.record) }

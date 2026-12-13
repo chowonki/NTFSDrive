@@ -194,12 +194,7 @@ public final class NTFSVolume {
               r.attrsOffset + 8 <= r.bytesInUse else {
             throw NTFSError.corrupt("record \(n) header")
         }
-        recordCache[n] = r
-        recordCacheOrder.append(n)
-        if recordCacheOrder.count > 4096 {
-            for old in recordCacheOrder.prefix(1024) { recordCache[old] = nil }
-            recordCacheOrder.removeFirst(1024)
-        }
+        cacheRecord(r)
         return r
     }
 
@@ -242,6 +237,11 @@ public final class NTFSVolume {
         lock.lock(); defer { lock.unlock() }
         if recordCache[r.number] == nil { recordCacheOrder.append(r.number) }
         recordCache[r.number] = r
+        // New records may be written without ever missing on a read. Bound both paths.
+        if recordCacheOrder.count > 4096 {
+            for old in recordCacheOrder.prefix(1024) { recordCache[old] = nil }
+            recordCacheOrder.removeFirst(1024)
+        }
     }
 
     public func file(_ n: UInt64) throws -> NTFSFile {
@@ -569,6 +569,7 @@ public final class NTFSVolume {
     // MARK: Statistics
 
     public func freeClusters() throws -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
         let bm = try bitmap()
         var used: UInt64 = 0
         let total = Int(boot.totalClusters)
@@ -578,7 +579,19 @@ public final class NTFSVolume {
         return boot.totalClusters - used
     }
 
-    var bitmapCache: [UInt8]?
+    /// One buffer per volume, accessed under the volume lock. Keeping an Array in both
+    /// the cache and each allocator used to copy the entire bitmap on the first bit change.
+    final class ClusterBitmap {
+        private var bytes: [UInt8]
+        init(_ bytes: [UInt8]) { self.bytes = bytes }
+        var count: Int { bytes.count }
+        subscript(i: Int) -> UInt8 {
+            get { bytes[i] }
+            set { bytes[i] = newValue }
+        }
+        subscript(range: Range<Int>) -> ArraySlice<UInt8> { bytes[range] }
+    }
+    var bitmapCache: ClusterBitmap?
 
     /// The clusters $BadClus lists (see `badClusters()`), and whether this session has made
     /// sure their $Bitmap bits are set.
@@ -622,7 +635,7 @@ public final class NTFSVolume {
         return lo < ranges.count && ranges[lo].contains(c) ? ranges[lo] : nil
     }
 
-    func bitmap() throws -> [UInt8] {
+    func bitmap() throws -> ClusterBitmap {
         lock.lock(); defer { lock.unlock() }
         if let b = bitmapCache { return b }
         let f = try file(MFTRef.bitmap)
@@ -632,8 +645,9 @@ public final class NTFSVolume {
         guard d.size >= UInt64(need) else { throw NTFSError.corrupt("$Bitmap is \(d.size) bytes, needs \(need)") }
         let b = try read(d, offset: 0, count: need)
         guard b.count == need else { throw NTFSError.corrupt("$Bitmap") }
-        bitmapCache = b
-        return b
+        let result = ClusterBitmap(b)
+        bitmapCache = result
+        return result
     }
 }
 

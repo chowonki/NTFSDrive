@@ -78,8 +78,8 @@ public protocol BlockDevice: AnyObject {
     /// Writes an aligned buffer.
     func writeAligned(at offset: UInt64, from buffer: UnsafeRawBufferPointer) throws
     func flush() throws
-    /// Makes every write issued so far reach the medium before any write issued after it (an
-    /// ordering point; `flush` also makes them durable). Defaults to `flush`.
+    /// Request ordering between earlier and later writes. Defaults to flush().
+    /// Persistence across power loss depends on the backing device and host API.
     func barrier() throws
 }
 
@@ -169,7 +169,9 @@ public final class FileDevice: BlockDevice {
 ///
 /// This driver keeps no journal, so what an interrupted session leaves on the disk is whatever
 /// part of its writes got there. Metadata writes are therefore kept in memory and written out
-/// in an order that leaves the volume consistent at every point ("soft updates" by ordering):
+/// in dependency order ("soft updates"). The model below assumes that the backend
+/// honors barriers and that each metadata unit reaches the medium intact. In particular,
+/// FSKit's metadata-cache flush does not document a hardware persistence guarantee.
 ///
 ///  - Every change runs inside an operation (`beginOp`/`endOp`; `NTFSVolume` opens one for
 ///    each outermost hold of its lock, i.e. each public call). Within an operation the
@@ -361,11 +363,14 @@ public final class AlignedDevice {
 
     // MARK: Undo
 
-    /// Old contents of the sectors of every write made while an undo scope is open (first
-    /// sector and contents, in the order of the writes), so a failed multi-step change can be
-    /// put back exactly, write by write in reverse order: the volume then passes back through
-    /// the same states it went through, each of them safe. Scopes nest.
-    private var undoJournal: [(UInt64, [UInt8])] = []
+    /// Keep the same boundaries on the way back as on the way out. In particular an INDX
+    /// block can occupy several discontiguous clusters, yet all its fixups belong to one
+    /// write. A barrier between its parts would make a partly restored block durable.
+    private struct UndoEntry {
+        let parts: [(UInt64, [UInt8])]
+        let group: UInt64?
+    }
+    private var undoJournal: [UndoEntry] = []
     private var undoScopes: [Int] = []
 
     /// Starts recording the old contents of every sector written from now on.
@@ -387,20 +392,17 @@ public final class AlignedDevice {
             guard let top = undoScopes.popLast() else { return }
             let entries = undoJournal[top...]
             undoJournal.removeSubrange(top...)
-            let saved = undoScopes
-            undoScopes = []          // the restoring writes are not recorded themselves
-            for (k, old) in entries.reversed() { stage([(k, old)]) }
-            undoScopes = saved
+            // stage() does not log another undo entry. Preserve the group too, so a later
+            // operation waiting for this file waits for its rollback as well.
+            for entry in entries.reversed() { stage(entry.parts, group: entry.group) }
             // Clusters allocated by the undone change are free again.
             freedPending = true
             scheduleWriteOut()
         }
     }
 
-    /// Saves the current contents of the sectors in `start..<end` (sector aligned) for the
-    /// innermost undo scope. Called with the lock held.
-    private func saveForUndo(start: UInt64, end: UInt64) throws {
-        guard !undoScopes.isEmpty, end > start else { return }
+    /// The current contents of the sectors in `start..<end` (sector aligned), with the lock held.
+    private func beforeImage(start: UInt64, end: UInt64) throws -> (UInt64, [UInt8]) {
         var buf = [UInt8](repeating: 0, count: Int(end - start))
         let ss = UInt64(sectorSize)
         // Sectors with pending contents need no device read.
@@ -409,7 +411,7 @@ public final class AlignedDevice {
         for i in 0..<n where pending[first + i] == nil { all = false; break }
         if !all { try buf.withUnsafeMutableBytes { try device.readAligned(at: start, into: $0) } }
         overlay(&buf, start: start)
-        undoJournal.append((first, buf))
+        return (first, buf)
     }
 
     public func read(at offset: UInt64, count: Int) throws -> [UInt8] {
@@ -456,7 +458,9 @@ public final class AlignedDevice {
         let start = offset / ss * ss
         let end = (offset + UInt64(bytes.count) + ss - 1) / ss * ss
         try lock.withLock {
-            if undo { try saveForUndo(start: start, end: end) }
+            if undo, !undoScopes.isEmpty {
+                undoJournal.append(UndoEntry(parts: [try beforeImage(start: start, end: end)], group: nil))
+            }
             if freedPending {
                 try writeOut()
                 try deviceFlush(barrier: true)
@@ -505,23 +509,25 @@ public final class AlignedDevice {
         let ss = UInt64(sectorSize)
         try lock.withLock {
             var staged: [(UInt64, [UInt8])] = []
+            var saved: [(UInt64, [UInt8])] = []
             for (offset, bytes) in parts where !bytes.isEmpty {
                 let start = offset / ss * ss
                 let end = (offset + UInt64(bytes.count) + ss - 1) / ss * ss
-                try saveForUndo(start: start, end: end)
+                if !undoScopes.isEmpty { saved.append(try beforeImage(start: start, end: end)) }
                 var buf: [UInt8]
                 if start == offset && end == offset + UInt64(bytes.count) {
                     buf = bytes
                 } else {
-                    buf = [UInt8](repeating: 0, count: Int(end - start))
-                    try buf.withUnsafeMutableBytes { try device.readAligned(at: start, into: $0) }
-                    overlay(&buf, start: start)
+                    if let old = saved.last { buf = old.1 }
+                    else { buf = try beforeImage(start: start, end: end).1 }
                     let skip = Int(offset - start)
                     buf.replaceSubrange(skip..<skip + bytes.count, with: bytes)
                 }
                 staged.append((start / ss, buf))
             }
             guard !staged.isEmpty else { return }
+            // A failed read of any part above has changed nothing, so only log a complete unit.
+            if !saved.isEmpty { undoJournal.append(UndoEntry(parts: saved, group: group)) }
             if unordered && staged.count == 1 { stageUnordered(firstSector: staged[0].0, staged[0].1) }
             else { stage(staged, group: group, independent: independent && !freedPending) }
             if pendingBytes > Self.maxDirtyBytes {

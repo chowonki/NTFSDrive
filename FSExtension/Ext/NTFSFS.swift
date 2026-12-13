@@ -61,7 +61,8 @@ final class FSKitDevice: BlockDevice {
         }
     }
 
-    /// Pushes everything written so far to the device (FSKit's resource cache flush).
+    /// FSKit exposes a synchronous kernel metadata-cache flush. Direct resource writes
+    /// complete synchronously, but this API does not promise a drive-cache flush.
     func flush() throws {
         if maintenance { return }
         do { try resource.metadataFlush() } catch {
@@ -464,6 +465,7 @@ final class NTFSItem: FSItem, @unchecked Sendable {
     /// FSKit item IDs: the root must be 2 and 0/1 are reserved, so records are offset by 16.
     static func fileID(_ record: UInt64) -> UInt64 { record == MFTRef.root ? FSItem.Identifier.rootDirectory.rawValue : record + 16 }
     var fileID: UInt64 { Self.fileID(record) }
+    var reference: UInt64 { MFTRef.make(record, sequence) }
 }
 
 // MARK: - Volume
@@ -706,7 +708,9 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         do {
             // The directory is read and searched under one engine lock (a concurrent create
             // could otherwise split the blocks a stale root points at).
-            let (e, f) = try ntfs.lookup(dirRecord: dir.record, name: s)
+            let (e, f) = try ntfs.withDirectory(reference: dir.reference) {
+                try ntfs.lookup(dirRecord: dir.record, name: s)
+            }
             if Self.hidden(e, in: dir.record) { return replyHandler(nil, nil, POSIXError(.ENOENT)) }
             replyHandler(item(for: f, parent: dir.record), FSFileName(string: e.name), nil)
         } catch {
@@ -800,7 +804,9 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         guard let dir = directory as? NTFSItem, dir.isDirectory else { return replyHandler(verifier, POSIXError(.ENOTDIR)) }
         do {
             // Read and listed under one engine lock (see `NTFSVolume.list(dirRecord:)`).
-            let (d, listed) = try ntfs.list(dirRecord: dir.record)
+            let (d, listed) = try ntfs.withDirectory(reference: dir.reference) {
+                try ntfs.list(dirRecord: dir.record)
+            }
             // The verifier follows the directory's change time (set by every entry added or
             // removed). Cookies stay valid across changes, so a different one is no error.
             let current = FSDirectoryVerifier(rawValue: max(1, d.changed))
@@ -828,7 +834,7 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
                 var attrs: FSItem.Attributes?
                 let itemID = FSItem.Identifier(rawValue: NTFSItem.fileID(e.record)) ?? .invalid
                 var type: FSItem.ItemType = e.isLink ? .symlink : e.isDirectory ? .directory : .file
-                if attributes != nil, let f = try? ntfs.file(e.record) {
+                if attributes != nil, let f = try? ntfs.file(e.record), f.reference == e.reference {
                     // Built from the record without adding an item to `items`.
                     let a = self.attributes(of: f, parent: dir.record)
                     attrs = a
@@ -898,9 +904,12 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         guard type == .file || type == .directory else { return replyHandler(nil, nil, POSIXError(.ENOTSUP)) }
         do {
             let s = try Self.name(name)
-            let f = try ntfs.create(in: dir.record, name: s, directory: type == .directory)
-            newAttributes.consumedAttributes = try applyNew(newAttributes, to: f, named: s, in: dir, isSymlink: false)
-            replyHandler(item(for: try ntfs.file(f.record), parent: dir.record), FSFileName(string: s), nil)
+            let created = try ntfs.withDirectory(reference: dir.reference) {
+                let f = try ntfs.create(in: dir.record, name: s, directory: type == .directory)
+                newAttributes.consumedAttributes = try applyNew(newAttributes, to: f, named: s, in: dir, isSymlink: false)
+                return try ntfs.file(f.record)
+            }
+            replyHandler(item(for: created, parent: dir.record), FSFileName(string: s), nil)
         } catch {
             replyHandler(nil, nil, posix(error))
         }
@@ -923,9 +932,12 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         guard let target = contents.string else { return replyHandler(nil, nil, POSIXError(.EINVAL)) }
         do {
             let s = try Self.name(name)
-            let f = try ntfs.createSymlink(in: dir.record, name: s, target: target)
-            newAttributes.consumedAttributes = try applyNew(newAttributes, to: f, named: s, in: dir, isSymlink: true)
-            replyHandler(item(for: try ntfs.file(f.record), parent: dir.record), FSFileName(string: s), nil)
+            let created = try ntfs.withDirectory(reference: dir.reference) {
+                let f = try ntfs.createSymlink(in: dir.record, name: s, target: target)
+                newAttributes.consumedAttributes = try applyNew(newAttributes, to: f, named: s, in: dir, isSymlink: true)
+                return try ntfs.file(f.record)
+            }
+            replyHandler(item(for: created, parent: dir.record), FSFileName(string: s), nil)
         } catch {
             replyHandler(nil, nil, posix(error))
         }
@@ -938,7 +950,9 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         guard !it.isDirectory else { return replyHandler(nil, POSIXError(.EPERM)) }
         do {
             let s = try Self.name(name)
-            try ntfs.link(record: it.record, sequence: it.sequence, to: dir.record, name: s)
+            _ = try ntfs.withDirectory(reference: dir.reference) {
+                try ntfs.link(record: it.record, sequence: it.sequence, to: dir.record, name: s)
+            }
             replyHandler(FSFileName(string: s), nil)
         } catch {
             replyHandler(nil, posix(error))
@@ -964,7 +978,7 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
             // Act on exactly the item the kernel resolved (by stored name and reference).
             let keep = keepOpen(it)
             do {
-                try ntfs.withLock {
+                try ntfs.withDirectory(reference: dir.reference) {
                     let e = try ntfs.lookup(dirRecord: dir.record, name: s, record: it.record).entry
                     try ntfs.remove(from: dir.record, name: e.name, expect: MFTRef.make(it.record, it.sequence), keepOpen: keep)
                 }
@@ -990,7 +1004,11 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
             let keepTarget = over.map { keepOpen($0) } ?? false
             do {
                 // Resolved and renamed under one engine lock.
-                try ntfs.withLock {
+                try ntfs.withDirectory(reference: src.reference) {
+                    // Hold the outer lock until the rename completes, including the
+                    // destination lookup. Both handles must still name live directories.
+                    let destination = try liveFile(dst)
+                    guard destination.isDirectory, destination.linkTag == nil else { throw POSIXError(.ENOTDIR) }
                     let e = try ntfs.lookup(dirRecord: src.record, name: s, record: it.record).entry
                     // The entry being replaced, exactly as stored (it may differ in normalization).
                     var targetName: String?

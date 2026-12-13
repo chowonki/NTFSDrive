@@ -244,7 +244,7 @@ struct DiskRow: View {
         case .other(let name) where disk.isThirdParty:
             return "\(name)이 맡고 있는 디스크입니다. NTFS Drive로 쓰려면 그 앱을 끄거나 지우세요."
         case .other(let name):
-            return "\(name)로 연결되어 있습니다. ‘NTFS Drive로 연결’을 누르면 쓸 수 있습니다."
+            return disk.isMounted ? "\(name)로 연결되어 있습니다. ‘NTFS Drive로 연결’을 누르면 쓰기 가능 여부를 확인합니다." : "‘NTFS Drive로 연결’을 눌러 다시 연결하세요."
         case .unknown:
             return "NTFS 내용을 읽지 못했습니다. 확장이 꺼져 있거나 디스크가 손상됐을 수 있습니다."
         default:

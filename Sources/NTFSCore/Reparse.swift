@@ -235,7 +235,7 @@ extension NTFSVolume {
             // its link is left (harmless), never a link that $R doesn't list.
             try reparseIndexAdd(tag: ReparseTag.symlink, reference: f.reference)
             do { try writeRecord(ed.record) } catch {
-                try? reparseIndexRemove(reference: f.reference)
+                try? reparseIndexRemove(reference: f.reference, tag: ReparseTag.symlink)
                 throw error
             }
         } catch {
@@ -251,10 +251,12 @@ extension NTFSVolume {
     /// keeps it there and in the directory entry); returns the new $FILE_NAME.
     private func markLink(_ ed: inout RecordEditor) throws -> FileNameAttr {
         guard let si = ed.find(AttrType.standardInformation.rawValue) else { throw NTFSError.corrupt("$STANDARD_INFORMATION") }
-        let attrs = ed.residentValue(at: si).u32(0x20) | FileAttr.reparsePoint
+        let standard = try ed.residentValue(at: si)
+        guard standard.count >= 0x24 else { throw NTFSError.corrupt("short $STANDARD_INFORMATION") }
+        let attrs = standard.u32(0x20) | FileAttr.reparsePoint
         var a4 = [UInt8].zeros(4); a4.put32(0, attrs)
-        ed.patchResident(at: si, valueOffset: 0x20, a4)
-        guard let fnAt = ed.find(AttrType.fileName.rawValue), var fn = FileNameAttr(ed.residentValue(at: fnAt)) else {
+        try ed.patchResident(at: si, valueOffset: 0x20, a4)
+        guard let fnAt = ed.find(AttrType.fileName.rawValue), var fn = FileNameAttr(try ed.residentValue(at: fnAt)) else {
             throw NTFSError.corrupt("$FILE_NAME")
         }
         fn.fileAttributes |= FileAttr.reparsePoint
@@ -287,20 +289,70 @@ extension NTFSVolume {
 
     func reparseIndexAdd(tag: UInt32, reference: UInt64) throws {
         let key = Self.reparseKey(tag: tag, reference: reference)
-        try updateViewIndex(try reparseIndexFile().record, name: Self.reparseIndexName) { es in
+        let f = try reparseIndexFile()
+        if try editReparseLeaf(f, key: key, adding: true) { return }
+        try updateViewIndex(f.record, name: Self.reparseIndexName) { es in
             if es.contains(where: { $0.key == key }) { return }
             es.append(ViewKey(key: key, data: []))
         }
     }
 
-    /// Removes the $R entries of a file (any tag; an entry that isn't there is no error).
-    func reparseIndexRemove(reference: UInt64) throws {
+    /// Remove the link's key. Fall back to a scan by reference if the tag is unavailable.
+    func reparseIndexRemove(reference: UInt64, tag: UInt32?) throws {
         let f = try reparseIndexFile()
-        guard let entries = try viewIndexEntries(f, name: Self.reparseIndexName),
-              entries.contains(where: { $0.key.count == 12 && $0.key.u64(4) == reference }) else { return }
+        if let tag, try editReparseLeaf(f, key: Self.reparseKey(tag: tag, reference: reference), adding: false) { return }
         try updateViewIndex(f.record, name: Self.reparseIndexName) { es in
             es.removeAll { $0.key.count == 12 && $0.key.u64(4) == reference }
         }
+    }
+
+    /// Update a single $R leaf when no separator or child pointer will change. A split, an
+    /// empty leaf or a separator deletion still uses the copy-on-write tree builder below.
+    private func editReparseLeaf(_ f: NTFSFile, key: [UInt8], adding: Bool) throws -> Bool {
+        guard let info = try viewIndexInfo(f, name: Self.reparseIndexName), info.rootHasChildren,
+              let allocation = info.allocation, info.root.value.u32(4) == 0x13 else { return false }
+        var entries = info.rootEntries
+        for _ in 0..<Self.maxIndexDepth {
+            guard let pivot = entries.first(where: { $0.isLast || Self.compareULongs($0.key, key) >= 0 }),
+                  let child = pivot.subnode else { throw NTFSError.corrupt("$Reparse:$R child") }
+            if !pivot.isLast && pivot.key == key { return adding }
+            let block = try readIndexBlock(info, vcn: child)
+            if block.hasChildren { entries = block.entries; continue }
+
+            let h = IndexBlock.headerOffset, start = block.entriesOffset
+            var bytes = block.bytes
+            let end = h + Int(bytes.u32(h + 4))
+            let leaf = try Self.parseViewNode(bytes, from: start, to: end)
+            guard leaf.allSatisfy({ $0.subnode == nil && ($0.isLast || $0.key.count == 12) }),
+                  let at = leaf.firstIndex(where: { $0.isLast || Self.compareULongs($0.key, key) >= 0 })
+            else { throw NTFSError.corrupt("$Reparse:$R leaf") }
+            let found = !leaf[at].isLast && leaf[at].key == key
+            if adding && found { return true }
+            if !adding && !found { return false }
+            var raw = leaf.map(\.raw)
+            if adding {
+                let entry = Self.encodeViewEntry(ViewKey(key: key, data: []), subnode: nil)
+                guard end + entry.count <= bytes.count else { return false }
+                raw.insert(entry, at: at)
+            } else {
+                guard leaf.count > 2 else { return false }
+                raw.remove(at: at)
+            }
+            let body = raw.flatMap { $0 }
+            guard start + body.count <= bytes.count else { throw NTFSError.corrupt("$Reparse:$R block size") }
+            bytes.replaceSubrange(start..<start + body.count, with: body)
+            if start + body.count < end {
+                bytes.replaceSubrange((start + body.count)..<end, with: [UInt8].zeros(end - start - body.count))
+            }
+            bytes.put32(h + 4, UInt32(start + body.count - h))
+            Fixup.protect(&bytes)
+            // A prior rebuild may not have published the root that points to this leaf yet.
+            let offset = try info.blockOffset(child)
+            dev.awaitGroups([f.record])
+            try writeNonResident(allocation, offset: offset, bytes: bytes, group: f.record)
+            return true
+        }
+        throw NTFSError.corrupt("$Reparse:$R too deep")
     }
 
     /// Adds the $R entry for a file that has a reparse point (repair, and for tests that give a
@@ -459,6 +511,7 @@ extension NTFSVolume {
         }
         var keys = current.map { ViewKey(key: $0.key, data: $0.data, padding: padding) }
         try change(&keys)
+        if keys.count == current.count, zip(keys, current).allSatisfy({ $0.key == $1.key && $0.data == $1.data }) { return }
         keys.sort { Self.compareULongs($0.key, $1.key) < 0 }
         let bs = info0.blockSize
         let entriesOfs = align8(0x28 + 2 * (bs / 512 + 1))
@@ -475,6 +528,7 @@ extension NTFSVolume {
         let leafSize = keys.reduce(0) { $0 + Self.encodeViewEntry($1, subnode: nil).count } + 16
 
         if leafSize <= (try rootRoom()) {
+            if info0.allocation != nil { dev.awaitGroups([record]) }
             try writeViewRoot(record, name: name, node: ViewNode(entries: keys.map { ($0, nil) }, last: nil), bitmap: [])
             return
         }
@@ -545,6 +599,9 @@ extension NTFSVolume {
             f = try file(record)
             let infoNow = try viewIndexInfo(f, name: name)!
             if size(items, lastPtr) > (try rootRoom()) { continue }   // the larger runlist took room: plan again
+            // A slot free in the in-memory tree may still be reachable through the root on
+            // disk. Publish all previous root changes before overwriting even the first slot.
+            dev.awaitGroups([record])
             for (j, node) in placed.enumerated() {
                 try writeNonResident(infoNow.allocation!, offset: UInt64(slots[j]) * UInt64(infoNow.vcnSize),
                                      bytes: Self.viewBlockBytes(bs, vcn: slots[j], node: node, entriesOffset: entriesOfs))
@@ -630,27 +687,42 @@ extension NTFSVolume {
     /// Writes the root node and, with `bitmap`, the index's $BITMAP: one record write when the
     /// bitmap is resident (an empty `bitmap` clears it).
     private func writeViewRoot(_ record: UInt64, name: [UInt16], node: ViewNode, bitmap: [UInt8]) throws {
+        let f = try file(record)
+        var bm = f.attribute(.bitmap, name: name)
+        guard bitmap.isEmpty || bm != nil else { throw NTFSError.corrupt("missing view index bitmap") }
+        // Growing an external bitmap can change the base record. Do that before editing it.
+        if var a = bm, a.nonResident {
+            guard !a.isSparse, !a.isCompressed, !a.isEncrypted, a.dataSize == a.initializedSize
+            else { throw NTFSError.unsupported("unusual view index bitmap") }
+            if a.dataSize < UInt64(bitmap.count) {
+                try resizeNonResident(f, &a, newSize: UInt64(bitmap.count), zeroNew: true)
+                bm = a
+            }
+        }
         var ed = RecordEditor(try readRecord(record))
         guard let p = ed.find(AttrType.indexRoot.rawValue, name: name) else { throw NTFSError.corrupt("$INDEX_ROOT") }
         try ed.setResidentValue(at: p, Self.viewRootValue(ed.residentValue(at: p), node: node))
-        var nonResidentBitmap: Attribute?
-        if let q = ed.find(AttrType.bitmap.rawValue, name: name) {
-            if ed.b[q + 8] == 0 {
-                let cur = ed.residentValue(at: q)
-                var v = bitmap + [UInt8].zeros(max(0, cur.count - bitmap.count))
-                if v.count % 8 != 0 { v += [UInt8].zeros(8 - v.count % 8) }
-                try ed.setResidentValue(at: q, v)
-            } else {
-                nonResidentBitmap = try file(record).attribute(.bitmap, name: name)
+        if let a = bm, a.nonResident {
+            // Reserve the new blocks while keeping every old one marked. Until the root
+            // switch is durable a crash may leak slots, never expose a reachable free slot.
+            let old = try read(a, offset: 0, count: Int(a.dataSize))
+            guard old.count == Int(a.dataSize) else { throw NTFSError.corrupt("short view index bitmap") }
+            let final = bitmap + [UInt8].zeros(old.count - bitmap.count)
+            let both = zip(old, final).map { $0 | $1 }
+            if both != old { try writeNonResident(a, offset: 0, bytes: both) }
+            try commitBaseRecord(ed)
+            if both != final { try writeNonResident(a, offset: 0, bytes: final) }
+            return
+        }
+        if bm != nil {
+            guard let q = ed.find(AttrType.bitmap.rawValue, name: name) else {
+                throw NTFSError.unsupported("view index bitmap outside base record")
             }
+            let cur = try ed.residentValue(at: q)
+            let n = align8(max(cur.count, bitmap.count))
+            try ed.setResidentValue(at: q, bitmap + [UInt8].zeros(n - bitmap.count))
         }
         try commitBaseRecord(ed)
-        if var bm = nonResidentBitmap {
-            if bm.dataSize < UInt64(bitmap.count) {
-                try resizeNonResident(try file(record), &bm, newSize: UInt64(bitmap.count), zeroNew: true)
-            }
-            try writeNonResident(bm, offset: 0, bytes: bitmap + [UInt8].zeros(Int(bm.dataSize) - bitmap.count))
-        }
     }
 
     /// Grows the index's $INDEX_ALLOCATION to hold `blocks` blocks (by doubling).

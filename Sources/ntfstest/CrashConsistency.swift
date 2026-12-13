@@ -42,6 +42,7 @@ final class OverlayDevice: BlockDevice {
     var isWritable: Bool { true }
     var onWrite: ((UInt64, [UInt8]) -> Void)?
     var onFlush: (() -> Void)?
+    var failNextReadAt: UInt64?
 
     init(_ base: CrashBase, overlay: [UInt64: [UInt8]] = [:]) {
         self.base = base
@@ -50,6 +51,10 @@ final class OverlayDevice: BlockDevice {
 
     func readAligned(at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer) throws {
         let n = buffer.count
+        if let position = failNextReadAt, position >= offset, position - offset < UInt64(n) {
+            failNextReadAt = nil
+            throw NTFSError.io("injected rollback")
+        }
         let total = base.bytes.count
         base.bytes.withUnsafeBytes { src in
             let start = Int(min(UInt64(total), offset))
@@ -786,6 +791,110 @@ func crashPerfMain() -> Int32 {
 }
 
 let crashConsistencyScenarios: [Scenario] = [
+    // Replace view-index trees repeatedly before the next sync. A slot available to the
+    // newest tree may still be reachable through an older root on the actual medium.
+    Scenario(name: "crash_view_index_ordering") {
+        let reparse = CrashOp(name: "reparse_block_reuse", setup: { v in
+            for i in 0..<140 { _ = try v.createSymlink(in: MFTRef.root, name: "s\(i)", target: "x") }
+        }) { v in
+            // The separators at and beside the first 4 KiB leaf boundary force rebuilds.
+            for i in 124...129 { try rm(v, "/", "s\(i)") }
+            _ = try v.createSymlink(in: MFTRef.root, name: "later", target: "x")
+        }
+        func descriptor(_ i: UInt32) -> [UInt8] {
+            var sd = [UInt8](repeating: 0, count: 20)
+            sd[0] = 1; sd[2] = 4; sd[3] = 0x80; sd[4] = 20
+            return sd + [1, 1, 0, 0, 0, 0, 0, 5] + leBytes(Int64(i), 4)
+        }
+        let secure = CrashOp(name: "security_block_reuse", setup: { v in
+            for i: UInt32 in 5000..<5020 {
+                try expect(try v.addSecurityDescriptor(descriptor(i)) != nil, "setup $Secure \(i)")
+            }
+        }) { v in
+            for i: UInt32 in 5020..<5024 {
+                try expect(try v.addSecurityDescriptor(descriptor(i)) != nil, "$Secure \(i)")
+            }
+        }
+        for op in [reparse, secure] {
+            let stats = try runCrashOp(op, long: false)
+            try expect(stats.bad == 0, "\(op.name): \(stats.bad)/\(stats.images): \(stats.examples.prefix(3))")
+        }
+        return []
+    },
+    // Appending to and removing from a non-full $R leaf should write that leaf only.
+    Scenario(name: "reparse_leaf_writes") {
+        let dev = OverlayDevice(CrashBase([UInt8](repeating: 0, count: 24 << 20)))
+        try NTFSFormatter.format(dev)
+        let v = try NTFSVolume(device: dev)
+        v.dev.flushDelay = 1e9
+        for i in 0..<300 { _ = try v.createSymlink(in: MFTRef.root, name: "s\(i)", target: "x") }
+        try v.finishWriting()
+        guard let allocation = try v.resolve("/$Extend/$Reparse").attribute(.indexAllocation, name: Array("$R".utf16))
+        else { throw TestFailure(description: "fixture: $R has no allocation") }
+        let spans = allocation.runs.compactMap { run -> Range<UInt64>? in
+            guard let lcn = run.lcn else { return nil }
+            return UInt64(lcn) * UInt64(v.clusterSize)..<UInt64(lcn + run.length) * UInt64(v.clusterSize)
+        }
+        var written = 0
+        dev.onWrite = { offset, bytes in
+            for span in spans {
+                let start = max(offset, span.lowerBound)
+                let end = min(offset + UInt64(bytes.count), span.upperBound)
+                if start < end { written += Int(end - start) }
+            }
+        }
+        _ = try v.createSymlink(in: MFTRef.root, name: "extra", target: "x")
+        try v.finishWriting()
+        try expect(written == v.boot.indexBlockSize, "insert wrote \(written) bytes of $R")
+        written = 0
+        try rm(v, "/", "extra")
+        try v.finishWriting()
+        try expect(written == v.boot.indexBlockSize, "remove wrote \(written) bytes of $R")
+        try expect(try NTFSVolume(device: dev).check().isEmpty, "leaf edits changed the tree")
+        return []
+    },
+    // One 4 KiB INDX block in two 2 KiB mapping pairs. Fail the removal after staging the
+    // index change and the deleted file's record, then observe each device write of the undo.
+    Scenario(name: "rollback_fragmented_index") {
+        let image = try makeImage("undo_subblock", size: 24 << 20, options: .init(clusterSize: 2048))
+        let initial = try openWritable(image)
+        let d = try initial.create(in: MFTRef.root, name: "d", directory: true)
+        for i in 0..<12 { _ = try initial.create(in: d.record, name: "item\(i)", directory: false) }
+        try initial.finishWriting()
+        guard let alloc = try initial.file(d.record).attribute(.indexAllocation, name: Array("$I30".utf16)),
+              alloc.runs.count == 1, let first = alloc.runs.first, let lcn = first.lcn,
+              first.length >= 2, first.length < 128,
+              let bm = try initial.file(MFTRef.mft).attribute(.bitmap)?.runs.first?.lcn else {
+            throw TestFailure(description: "fixture: index or MFT bitmap")
+        }
+        try RawImage(image).editRecord(d.record) { b in
+            guard let p = RawImage.findAttribute(b, 0xA0, named: true) else { throw TestFailure(description: "fixture: index") }
+            let pairs: [UInt8] = [0x41, 1] + leBytes(lcn, 4) + [0x11, UInt8(first.length - 1), 1, 0]
+            try RawImage.setMappingPairs(&b, at: p, pairs)
+        }
+        try checkImage(image)
+        let dev = OverlayDevice(CrashBase(Array(try Data(contentsOf: URL(fileURLWithPath: image)))))
+        let v = try NTFSVolume(device: dev)
+        v.dev.flushDelay = 1e9
+        let start = UInt64(lcn) * 2048, end = start + 4096
+        var complete = 0, partial = 0
+        dev.onWrite = { offset, bytes in
+            let stop = offset + UInt64(bytes.count)
+            if offset < end && stop > start {
+                if offset <= start && stop >= end { complete += 1 } else { partial += 1 }
+            }
+        }
+        dev.failNextReadAt = UInt64(bm) * 2048
+        do {
+            try v.remove(from: d.record, name: "item1")
+            throw TestFailure(description: "fixture: deletion succeeded")
+        } catch NTFSError.io("injected rollback") {}
+        try v.finishWriting()
+        try expect(complete >= 1 && partial == 0, "INDX: \(complete) complete writes, \(partial) partial writes")
+        let after = try NTFSVolume(device: dev)
+        try expect(try after.resolve("/d/item1").record > 0 && after.check().isEmpty, "rollback lost the file")
+        return []
+    },
     // Every operation: crash images (prefixes, subsets of flush windows, torn writes) must
     // check clean and become writable again (a shorter form of NTFSTEST_CRASH=long).
     Scenario(name: "crash_consistency_ordering") {

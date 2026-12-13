@@ -22,11 +22,15 @@ public struct BootSector {
         bytesPerSector = Int(b.u16(0x0B))
         guard [256, 512, 1024, 2048, 4096].contains(bytesPerSector) else { throw NTFSError.corrupt("bytes/sector \(bytesPerSector)") }
         let spc = b.u8(0x0D)
-        sectorsPerCluster = spc <= 0x80 ? Int(spc) : 1 << (256 - Int(spc))
-        guard sectorsPerCluster > 0 else { throw NTFSError.corrupt("sectors/cluster") }
+        // Reject an impossible exponent before shifting or multiplying by the sector size.
+        // Even with 256-byte sectors, 2 MB holds at most 2^13 sectors.
+        let exponent = 256 - Int(spc)
+        guard spc <= 0x80 || exponent <= 13 else { throw NTFSError.corrupt("sectors/cluster") }
+        sectorsPerCluster = spc <= 0x80 ? Int(spc) : 1 << exponent
+        guard sectorsPerCluster > 0, sectorsPerCluster <= (2 << 20) / bytesPerSector else {
+            throw NTFSError.corrupt("sectors/cluster")
+        }
         clusterSize = bytesPerSector * sectorsPerCluster
-        // NTFS clusters are at most 2 MB.
-        guard clusterSize <= 2 << 20 else { throw NTFSError.corrupt("cluster size \(clusterSize)") }
         totalSectors = b.u64(0x28)
         mftLCN = b.u64(0x30)
         mftMirrLCN = b.u64(0x38)
@@ -264,6 +268,21 @@ struct MFTRecord {
     var isExtension: Bool { bytes.u64(0x20) != 0 }
     var nextInstance: UInt16 { bytes.u16(0x28) }
 
+    /// Both parsing and editing must keep the value within its own resident attribute,
+    /// past the fixed header and any name. An editor may be working on a raw record.
+    static func residentRange(_ bytes: [UInt8], at p: Int, limit: Int) throws -> Range<Int> {
+        guard p >= 0, limit <= bytes.count, p <= limit - 0x18, bytes[p + 8] == 0 else {
+            throw NTFSError.corrupt("resident header")
+        }
+        let len = Int(bytes.u32(p + 4)), vLen = Int(bytes.u32(p + 0x10)), vOfs = Int(bytes.u16(p + 0x14))
+        let nameLen = Int(bytes[p + 9]), nameOfs = Int(bytes.u16(p + 10))
+        guard len % 8 == 0, len <= limit - p, vOfs >= 0x18, vOfs + vLen <= len,
+              nameLen == 0 || (nameOfs >= 0x18 && nameOfs + nameLen * 2 <= vOfs) else {
+            throw NTFSError.corrupt("resident value")
+        }
+        return (p + vOfs)..<(p + vOfs + vLen)
+    }
+
     func attributes() throws -> [AttrRecord] {
         var out: [AttrRecord] = []
         var p = attrsOffset
@@ -282,6 +301,7 @@ struct MFTRecord {
             a.offset = p
             a.length = len
             if nonRes {
+                guard type != AttrType.fileName.rawValue else { throw NTFSError.corrupt("non-resident $FILE_NAME") }
                 guard len >= 0x40 else { throw NTFSError.corrupt("non-resident header") }
                 a.lowestVCN = Int64(bitPattern: bytes.u64(p + 0x10))
                 a.highestVCN = Int64(bitPattern: bytes.u64(p + 0x18))
@@ -298,10 +318,7 @@ struct MFTRecord {
                 }
                 a.runs = try Runlist.decode(bytes, from: p + mpOfs, to: p + len, startVCN: a.lowestVCN)
             } else {
-                guard len >= 0x18 else { throw NTFSError.corrupt("resident header") }
-                let vLen = Int(bytes.u32(p + 0x10)), vOfs = Int(bytes.u16(p + 0x14))
-                guard vOfs + vLen <= len else { throw NTFSError.corrupt("resident value") }
-                a.value = Array(bytes[(p + vOfs)..<(p + vOfs + vLen)])
+                a.value = Array(bytes[try Self.residentRange(bytes, at: p, limit: limit)])
             }
             out.append(a)
             p += len

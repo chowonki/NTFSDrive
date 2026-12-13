@@ -13,7 +13,8 @@ struct IndexEntry {
     /// Size of the entry when encoded.
     var encodedLength: Int { (16 + key.count + 7) / 8 * 8 + (hasSubnode ? 8 : 0) }
 
-    func encoded() -> [UInt8] {
+    func encoded() throws -> [UInt8] {
+        guard encodedLength <= Int(UInt16.max) else { throw NTFSError.corrupt("index entry too long") }
         var b = [UInt8].zeros(encodedLength)
         b.put64(0, isLast ? 0 : reference)
         b.put16(8, UInt16(encodedLength))
@@ -26,14 +27,23 @@ struct IndexEntry {
 
     static func parse(_ b: [UInt8], from start: Int, to end: Int) throws -> [IndexEntry] {
         // The node header's offsets come from disk: keep the entries inside the buffer.
-        guard start >= 0, start <= end, end <= b.count else { throw NTFSError.corrupt("index node header") }
+        guard start >= 0, start <= end, end <= b.count, start % 8 == 0, end % 8 == 0 else {
+            throw NTFSError.corrupt("index node header")
+        }
         var out: [IndexEntry] = []
         var p = start
         while p + 16 <= end {
             let len = Int(b.u16(p + 8)), keyLen = Int(b.u16(p + 10)), flags = b.u16(p + 12)
-            guard len >= 16, p + len <= end, 16 + keyLen <= len else { throw NTFSError.corrupt("index entry") }
+            // The length includes key padding and, for a branch, a separate child VCN.
+            let childBytes = flags & 1 == 0 ? 0 : 8
+            guard len % 8 == 0, p + len <= end, 16 + keyLen + childBytes <= len else {
+                throw NTFSError.corrupt("index entry")
+            }
             var e = IndexEntry(reference: b.u64(p), flags: flags, key: Array(b[(p + 16)..<(p + 16 + keyLen)]), subnode: nil)
-            if flags & 1 != 0 { e.subnode = Int64(bitPattern: b.u64(p + len - 8)) }
+            if childBytes != 0 {
+                guard let vcn = Int64(exactly: b.u64(p + len - 8)) else { throw NTFSError.corrupt("negative index VCN") }
+                e.subnode = vcn
+            }
             out.append(e)
             if flags & 2 != 0 { return out }
             p += len
@@ -63,6 +73,18 @@ extension NTFSVolume {
         var bitmap: Attribute?
         /// Bytes per index-allocation VCN.
         var vcnSize: Int
+
+        /// The referenced block must occupy one whole bitmap slot in the allocation.
+        func blockOffset(_ vcn: Int64) throws -> UInt64 {
+            let bytes = UInt64(blockSize)
+            guard let a = allocation, vcn >= 0, a.dataSize >= bytes,
+                  UInt64(vcn) <= (a.dataSize - bytes) / UInt64(vcnSize) else {
+                throw NTFSError.corrupt("index sub-node VCN \(vcn) outside the allocation")
+            }
+            let offset = UInt64(vcn) * UInt64(vcnSize)
+            guard offset % bytes == 0 else { throw NTFSError.corrupt("misaligned index sub-node VCN \(vcn)") }
+            return offset
+        }
     }
 
     static let i30: [UInt16] = Array("$I30".utf16)
@@ -98,13 +120,18 @@ extension NTFSVolume {
     /// as large as the allocation needs: both are read and rewritten whole, so a damaged size
     /// must be an error, not a buffer of that size (or a loop over that many blocks).
     func checkIndexSizes(_ info: IndexInfo, record: UInt64) throws {
+        // A larger size in the root would make a single rewrite span adjacent blocks.
+        guard info.blockSize == boot.indexBlockSize, info.blockSize >= info.vcnSize, info.blockSize % info.vcnSize == 0 else {
+            throw NTFSError.corrupt("index block size \(info.blockSize) in record \(record) disagrees with volume geometry")
+        }
         if let a = info.allocation {
             guard a.nonResident, !a.isCompressed, !a.isSparse else {
                 throw NTFSError.corrupt("index allocation of record \(record) is not plain clusters")
             }
             let cs = UInt64(clusterSize)
             let clusters = a.runs.reduce(UInt64(0)) { $0 + ($1.lcn != nil ? UInt64($1.length) : 0) }
-            guard a.dataSize <= boot.totalClusters * cs, a.runs.allSatisfy({ $0.lcn != nil }), a.dataSize <= clusters * cs else {
+            guard a.dataSize % UInt64(info.blockSize) == 0, a.dataSize <= boot.totalClusters * cs,
+                  a.runs.allSatisfy({ $0.lcn != nil }), a.dataSize <= clusters * cs else {
                 throw NTFSError.corrupt("index allocation size \(a.dataSize) in record \(record)")
             }
         }
@@ -117,19 +144,17 @@ extension NTFSVolume {
 
     func readIndexBlock(_ info: IndexInfo, vcn: Int64) throws -> IndexBlock {
         guard let alloc = info.allocation else { throw NTFSError.corrupt("sub-node without $INDEX_ALLOCATION") }
-        // The block must lie inside the allocation (vcnSize ≤ 64 KB, so a VCN below this bound
-        // can't overflow the multiplication).
-        let blockBytes = UInt64(info.blockSize)
-        guard vcn >= 0, alloc.dataSize >= blockBytes,
-              UInt64(vcn) <= (alloc.dataSize - blockBytes) / UInt64(info.vcnSize) else {
-            throw NTFSError.corrupt("index sub-node VCN \(vcn) outside the allocation")
-        }
-        var b = try readNonResident(alloc, offset: UInt64(vcn) * UInt64(info.vcnSize), count: info.blockSize)
+        let offset = try info.blockOffset(vcn)
+        var b = try readNonResident(alloc, offset: offset, count: info.blockSize)
         guard b.count == info.blockSize, Array(b[0..<4]) == Array("INDX".utf8) else {
             throw NTFSError.corrupt("INDX signature at vcn \(vcn)")
         }
         try Fixup.apply(&b)
         let h = IndexBlock.headerOffset
+        guard b.u64(0x10) == UInt64(vcn), Int(b.u32(h + 8)) == info.blockSize - h,
+              Int(b.u32(h)) >= 16, Int(b.u32(h)) + h >= Int(b.u16(4)) + 2 * Int(b.u16(6)) else {
+            throw NTFSError.corrupt("INDX block geometry at VCN \(vcn)")
+        }
         let entries = try IndexEntry.parse(b, from: h + Int(b.u32(h)), to: h + Int(b.u32(h + 4)))
         return IndexBlock(vcn: vcn, bytes: b, entries: entries)
     }
@@ -270,6 +295,17 @@ extension NTFSVolume {
     public func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock(); defer { lock.unlock() }
         return try body()
+    }
+
+    /// FSKit may still hold a directory vnode after its slot has been recycled. Keep
+    /// the sequence check and the operation under the same volume lock.
+    public func withDirectory<T>(reference: UInt64, _ body: () throws -> T) throws -> T {
+        try withLock {
+            let directory = try file(MFTRef.record(reference))
+            guard directory.reference == reference else { throw NTFSError.notFound }
+            guard directory.isDirectory, directory.linkTag == nil else { throw NTFSError.notDirectory }
+            return try body()
+        }
     }
 
     /// Resolves a "/"-separated path from the root.

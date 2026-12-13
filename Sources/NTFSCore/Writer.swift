@@ -119,8 +119,12 @@ extension NTFSVolume {
         guard let root = try? file(MFTRef.root), let e = try? lookup(root, name: "hiberfil.sys"),
               let f = try? file(e.record), let d = f.data, d.size >= 4,
               let head = try? read(d, offset: 0, count: 4) else { return false }
+        // "hibr" (Windows 8+ writes "HIBR") is an image Windows will resume from. "wake" is an
+        // image already resumed from: it stays in the header after a normal resume and shutdown,
+        // so it must not block writing (ntfs-3g reads it the same way). An unfinished resume
+        // still leaves $LogFile unclean, which `logFileProblem` catches.
         let tag = String(decoding: head, as: UTF8.self).lowercased()
-        return tag == "hibr" || tag == "wake"
+        return tag == "hibr"
     }
 
     /// $LogFile must be clean (all transactions committed) or already reset. There are two
@@ -528,13 +532,19 @@ extension NTFSVolume {
         let total = Int(boot.totalClusters)
         guard total > 0 else { throw NTFSError.noSpace }
         try reserveBadClusters()
-        let original = try bitmap()
+        // The bitmap is taken out of the cache while it is searched and marked, so this function
+        // holds the only reference and marking it changes it in place. Copying it instead (copy
+        // on write of an array the cache still shares) copied the whole $Bitmap, 32 MB on a 1 TB
+        // disk, for every allocation: once per extending write during a large copy.
+        var bm = try bitmap()
+        bitmapCache = nil
+        defer { if bitmapCache == nil { bitmapCache = bm } }
         let zone = forMFT ? 0..<0 : mftZone()
 
         /// Finds `count` clusters outside `avoid`, scanning from `start` and wrapping. Returns the
-        /// runs and the bitmap with them marked, or nil when there are not enough.
-        func search(avoid: Range<Int>) -> ([Run], [UInt8])? {
-            var bm = original
+        /// runs, or nil when there are not enough. It only reads the bitmap: the scan visits each
+        /// cluster at most once, so it can't hand out the same clusters twice.
+        func search(avoid: Range<Int>) -> [Run]? {
             var start = Int(hint ?? allocHint) % total
             if avoid.contains(start) { start = avoid.upperBound % total }
             func used(_ c: Int) -> Bool { bm[c >> 3] & (1 << (c & 7)) != 0 || avoid.contains(c) }
@@ -568,8 +578,6 @@ extension NTFSVolume {
                         var n = 1
                         while n < need, c + n < total, !used(c + n) { n += 1 }
                         runs.append(Run(vcn: 0, length: Int64(n), lcn: Int64(c)))
-                        // Mark now so a wrapped scan can't hand out the same clusters twice.
-                        for k in c..<(c + n) { bm[k >> 3] |= 1 << (k & 7) }
                         need -= n
                         c += n; scanned += n
                     } else { c += 1; scanned += 1 }
@@ -577,14 +585,14 @@ extension NTFSVolume {
                 }
                 guard need == 0 else { return nil }
             }
-            for r in runs {
-                for c in Int(r.lcn!)..<Int(r.lcn! + r.length) { bm[c >> 3] |= 1 << (c & 7) }
-            }
-            return (runs, bm)
+            return runs
         }
 
-        guard let (runs, bm) = search(avoid: zone) ?? (zone.isEmpty ? nil : search(avoid: 0..<0)) else {
+        guard let runs = search(avoid: zone) ?? (zone.isEmpty ? nil : search(avoid: 0..<0)) else {
             throw NTFSError.noSpace
+        }
+        for r in runs {
+            for c in Int(r.lcn!)..<Int(r.lcn! + r.length) { bm[c >> 3] |= 1 << (c & 7) }
         }
         try storeBitmap(bm, changed: runs)
         if !forMFT, let last = runs.last { allocHint = last.lcn! + last.length }
@@ -598,10 +606,13 @@ extension NTFSVolume {
         let totalUnits = total / unit
         guard totalUnits > 0 else { throw NTFSError.noSpace }
         try reserveBadClusters()
-        let original = try bitmap()
+        // Taken out of the cache so marking it doesn't copy it (see `allocateClusters`).
+        var bm = try bitmap()
+        bitmapCache = nil
+        defer { if bitmapCache == nil { bitmapCache = bm } }
         let zone = forMFT ? 0..<0 : mftZone()
-        func search(avoid: Range<Int>) -> ([Run], [UInt8])? {
-            var bm = original
+        /// Reads the bitmap only; each unit is visited at most once.
+        func search(avoid: Range<Int>) -> [Run]? {
             func free(_ u: Int) -> Bool {
                 let c = u * unit
                 for k in c..<(c + unit) where bm[k >> 3] & (1 << (k & 7)) != 0 || avoid.contains(k) { return false }
@@ -633,7 +644,6 @@ extension NTFSVolume {
                         } else {
                             runs.append(Run(vcn: 0, length: Int64(unit), lcn: Int64(u * unit)))
                         }
-                        for k in (u * unit)..<(u * unit + unit) { bm[k >> 3] |= 1 << (k & 7) }
                         need -= 1
                     }
                     u += 1; scanned += 1
@@ -641,13 +651,13 @@ extension NTFSVolume {
                 }
                 guard need == 0 else { return nil }
             }
-            for r in runs {
-                for c in Int(r.lcn!)..<Int(r.lcn! + r.length) { bm[c >> 3] |= 1 << (c & 7) }
-            }
-            return (runs, bm)
+            return runs
         }
-        guard let (runs, bm) = search(avoid: zone) ?? (zone.isEmpty ? nil : search(avoid: 0..<0)) else {
+        guard let runs = search(avoid: zone) ?? (zone.isEmpty ? nil : search(avoid: 0..<0)) else {
             throw NTFSError.noSpace
+        }
+        for r in runs {
+            for c in Int(r.lcn!)..<Int(r.lcn! + r.length) { bm[c >> 3] |= 1 << (c & 7) }
         }
         try storeBitmap(bm, changed: runs)
         if !forMFT, let last = runs.last { allocHint = last.lcn! + last.length }
@@ -667,8 +677,11 @@ extension NTFSVolume {
     /// used when the file that still mapped it lets go of it (it belongs to $BadClus:$Bad then,
     /// and must never be handed out again).
     func freeClusters(_ runs: [Run]) throws {
-        var bm = try bitmap()
         let bad = try badClusters()
+        // Taken out of the cache so clearing bits doesn't copy it (see `allocateClusters`).
+        var bm = try bitmap()
+        bitmapCache = nil
+        defer { if bitmapCache == nil { bitmapCache = bm } }
         var allocated: [Run] = []
         for r in runs {
             guard let lcn = r.lcn, r.length > 0 else { continue }

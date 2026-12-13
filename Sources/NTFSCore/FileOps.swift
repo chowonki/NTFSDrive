@@ -398,22 +398,31 @@ extension NTFSVolume {
         lock.lock(); defer { lock.unlock() }
         let pending = pendingDirUpdates
         pendingDirUpdates.removeAll()
+        // One file that fails (a write error) must not drop the others' updates: each file is
+        // done on its own, and the ones that failed stay queued for the next flush.
+        var failure: Error?
         for rec in pending {
             guard let f = try? file(rec), let si = f.standardInfo, si.count >= 0x24 else { continue }
-            for fn in f.fileNames {
-                var n = fn
-                n.created = si.u64(0); n.modified = si.u64(8); n.mftChanged = si.u64(0x10); n.accessed = si.u64(0x18)
-                n.fileAttributes = (si.u32(0x20) & ~FileAttr.directory) | (f.isDirectory ? FileAttr.directory : 0)
-                if !f.isDirectory, let d = f.data {
-                    n.dataSize = d.size
-                    n.allocatedSize = sizeOnDisk(d)
+            do {
+                for fn in f.fileNames {
+                    var n = fn
+                    n.created = si.u64(0); n.modified = si.u64(8); n.mftChanged = si.u64(0x10); n.accessed = si.u64(0x18)
+                    n.fileAttributes = (si.u32(0x20) & ~FileAttr.directory) | (f.isDirectory ? FileAttr.directory : 0)
+                    if !f.isDirectory, let d = f.data {
+                        n.dataSize = d.size
+                        n.allocatedSize = sizeOnDisk(d)
+                    }
+                    // Every name of the file (hard links): each one's copy in the record and in its
+                    // directory's index entry. A copy that is already current is not rewritten.
+                    if n.encoded() != fn.encoded() { try replaceFileName(f, old: fn, new: n) }
+                    try? indexUpdateKey(dir: fn.parentRecord, reference: f.reference, fileName: n)
                 }
-                // Every name of the file (hard links): each one's copy in the record and in its
-                // directory's index entry. A copy that is already current is not rewritten.
-                if n.encoded() != fn.encoded() { try replaceFileName(f, old: fn, new: n) }
-                try? indexUpdateKey(dir: fn.parentRecord, reference: f.reference, fileName: n)
+            } catch {
+                pendingDirUpdates.insert(rec)
+                if failure == nil { failure = error }
             }
         }
+        if let failure { throw failure }
     }
 
     /// Replaces a $FILE_NAME value in the file's record (matched by parent and name).
@@ -493,7 +502,29 @@ extension NTFSVolume {
         try releaseRecords([f.record] + own)
         pendingDirUpdates.remove(f.record)
         if f.attribute(.reparsePoint) != nil { try reparseIndexRemove(reference: f.reference) }
+        // Windows gives many files an object ID (link tracking, Office, OneDrive); its entry in
+        // $Extend\$ObjId:$O must go with the file, or the index points at a free (later reused)
+        // record and Windows chkdsk reports it. Like a $R entry, one left behind by an interruption
+        // is harmless; a failure here leaves what earlier versions always left, so it doesn't
+        // fail the delete.
+        if let oid = f.attribute(.objectID), !oid.nonResident, oid.value.count >= 16 {
+            try? objectIdIndexRemove(guid: Array(oid.value[0..<16]), reference: f.reference)
+        }
         for a in f.attributes where a.nonResident { try freeClusters(a.runs) }
+    }
+
+    static let objectIdIndexName = Array("$O".utf16)
+
+    /// Removes a file's entry from the object ID index ($Extend\$ObjId:$O: key the 16-byte GUID,
+    /// data starting with the file reference). Nothing to do without the index or the entry.
+    func objectIdIndexRemove(guid: [UInt8], reference: UInt64) throws {
+        guard let ext = try? file(MFTRef.extend), let e = try? lookup(ext, name: "$ObjId") else { return }
+        let f = try file(e.record)
+        guard let root = f.attribute(.indexRoot, name: Self.objectIdIndexName), root.fragments.first?.record == f.record,
+              let entries = try viewIndexEntries(f, name: Self.objectIdIndexName) else { return }
+        func matches(_ k: [UInt8], _ d: [UInt8]) -> Bool { k == guid && d.count >= 8 && d.u64(0) == reference }
+        guard entries.contains(where: { matches($0.key, $0.data) }) else { return }
+        try updateViewIndex(f.record, name: Self.objectIdIndexName) { ks in ks.removeAll { matches($0.key, $0.data) } }
     }
 
     /// Frees a file that was unlinked while open, once its last user is gone.

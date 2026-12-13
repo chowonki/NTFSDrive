@@ -98,6 +98,109 @@ final class DiskStore: ObservableObject {
         }, ctx)
         refreshExtensionState()
         refreshFormatSupport()
+        // After sleep (or switching back to this user) a USB disk may have been reset under its
+        // mount: the mount stays, but nothing answers for it, so Finder shows an empty
+        // "Untitled" disk that only force-eject removes. Each NTFS Drive mount is checked then.
+        let nc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            nc.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { DiskStore.shared.checkMountsSoon() }
+            }
+        }
+    }
+
+    // MARK: Mounts that stopped answering
+
+    /// Whether the extension answers for the volume mounted at `path`: it always has a value
+    /// for the write-block attribute of the root. A mount it doesn't serve any more gives an
+    /// error (or none at all, which the caller times out).
+    nonisolated static func mountAnswers(_ path: String) -> Bool {
+        var sfs = statfs()
+        guard statfs(path, &sfs) == 0 else { return false }
+        var buffer = [UInt8](repeating: 0, count: 64)
+        return getxattr(path, HostLogic.writeBlockAttribute, &buffer, buffer.count, 0, 0) > 0
+    }
+
+    /// `mountAnswers` on a thread of its own: true/false, or nil when it gave no answer within
+    /// `timeout` seconds (the call stays blocked; its thread is left to finish on its own).
+    nonisolated static func probeMount(_ path: String, timeout: Double) async -> Bool? {
+        await withCheckedContinuation { (cont: CheckedContinuation<Bool?, Never>) in
+            let once = OnceFlag()
+            Thread.detachNewThread {
+                let ok = mountAnswers(path)
+                if once.claim() { cont.resume(returning: ok) }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                if once.claim() { cont.resume(returning: nil) }
+            }
+        }
+    }
+
+    private final class OnceFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func claim() -> Bool { lock.withLock { if done { return false }; done = true; return true } }
+    }
+
+    private var checkingMounts = false
+
+    /// Checks every NTFS Drive mount a few seconds from now (the disk needs a moment to come
+    /// back after wake). A mount that fails twice is unmounted by force and mounted again; one
+    /// that doesn't answer at all may still be busy writing, so the user is asked first.
+    func checkMountsSoon() {
+        guard !checkingMounts else { return }
+        checkingMounts = true
+        Task { @MainActor in
+            defer { checkingMounts = false }
+            try? await Task.sleep(for: .seconds(5))
+            for d in disks where d.driver == .ours {
+                guard let path = d.mountURL?.path, !isWorking(d) else { continue }
+                var answer = await Self.probeMount(path, timeout: 10)
+                if answer == false {
+                    try? await Task.sleep(for: .seconds(3))
+                    answer = await Self.probeMount(path, timeout: 10)
+                }
+                switch answer {
+                case true?: continue
+                case false?: forceRemount(d)
+                case nil:
+                    let a = NSAlert()
+                    a.messageText = "\(d.displayName)이(가) 응답하지 않습니다"
+                    a.informativeText = "잠자기에서 깨어난 뒤 디스크 연결이 끊긴 것 같습니다. 강제로 연결 해제한 뒤 다시 연결할까요? 아직 쓰는 중인 파일이 있었다면 그 내용은 잃을 수 있습니다."
+                    a.addButton(withTitle: "다시 연결")
+                    a.addButton(withTitle: "그대로 두기")
+                    if a.runModal() == .alertFirstButtonReturn { forceRemount(d) }
+                }
+            }
+        }
+    }
+
+    /// Unmounts by force (nothing answers for the mount, so a normal unmount would fail) and
+    /// mounts again.
+    func forceRemount(_ d: NTFSDisk) {
+        guard let disk = raw[d.bsdName], !busy.contains(d.bsdName) else { return }
+        busy.insert(d.bsdName)
+        DADiskUnmount(disk, DADiskUnmountOptions(kDADiskUnmountOptionForce), Self.daDone, Self.callback({ [weak self] err in
+            if let err {
+                self?.busy.remove(d.bsdName)
+                self?.alert = "\(d.displayName)을(를) 다시 연결하지 못했습니다.\n\(err)"
+                return
+            }
+            Self.mount(disk, volume: d.displayName) { err in
+                self?.busy.remove(d.bsdName)
+                if let err { self?.alert = "\(d.displayName)을(를) 다시 연결하지 못했습니다.\n\(err)" }
+            }
+        }, d.displayName, .unmount))
+    }
+
+    /// Asks whether to try again by force after a normal unmount or eject was refused.
+    private func askForce(_ d: NTFSDisk, _ err: String, eject: Bool) -> Bool {
+        let a = NSAlert()
+        a.messageText = eject ? "\(d.displayName)을(를) 꺼내지 못했습니다" : "\(d.displayName)을(를) 연결 해제하지 못했습니다"
+        a.informativeText = err + "\n\n강제로 \(eject ? "꺼낼" : "연결 해제할")까요? 디스크를 쓰고 있는 앱이 있으면 저장하지 않은 내용을 잃을 수 있습니다."
+        a.addButton(withTitle: eject ? "강제로 꺼내기" : "강제로 연결 해제")
+        a.addButton(withTitle: "취소")
+        return a.runModal() == .alertFirstButtonReturn
     }
 
     // MARK: Disk list
@@ -246,9 +349,18 @@ final class DiskStore: ObservableObject {
         guard let disk = raw[d.bsdName], !busy.contains(d.bsdName) else { completion?(false); return }
         busy.insert(d.bsdName)
         Self.unmount(disk, whole: false, volume: d.displayName) { [weak self] err in
-            self?.busy.remove(d.bsdName)
-            if let err { self?.alert = "\(d.displayName)을(를) 연결 해제하지 못했습니다.\n\(err)" }
-            completion?(err == nil)
+            guard let self else { return }
+            guard let err else { self.busy.remove(d.bsdName); completion?(true); return }
+            guard self.askForce(d, err, eject: false) else {
+                self.busy.remove(d.bsdName)
+                completion?(false)
+                return
+            }
+            Self.unmount(disk, whole: false, force: true, volume: d.displayName) { err in
+                self.busy.remove(d.bsdName)
+                if let err { self.alert = "\(d.displayName)을(를) 연결 해제하지 못했습니다.\n\(err)" }
+                completion?(err == nil)
+            }
         }
     }
 
@@ -256,15 +368,23 @@ final class DiskStore: ObservableObject {
     func eject(_ d: NTFSDisk) {
         guard !isWorking(d), let disk = raw[d.bsdName], let whole = DADiskCopyWholeDisk(disk) else { return }
         busy.insert(d.bsdName)
-        Self.unmount(whole, whole: true, volume: d.displayName) { [weak self] err in
-            if let err {
-                self?.busy.remove(d.bsdName)
-                self?.alert = "\(d.displayName)을(를) 꺼내지 못했습니다.\n\(err)"
-                return
-            }
-            Self.eject(whole, volume: d.displayName) { err in
+        func ejectNow() {
+            Self.eject(whole, volume: d.displayName) { [weak self] err in
                 self?.busy.remove(d.bsdName)
                 if let err { self?.alert = "디스크를 꺼내지 못했습니다.\n\(err)" }
+            }
+        }
+        Self.unmount(whole, whole: true, volume: d.displayName) { [weak self] err in
+            guard let self else { return }
+            guard let err else { return ejectNow() }
+            guard self.askForce(d, err, eject: true) else { self.busy.remove(d.bsdName); return }
+            Self.unmount(whole, whole: true, force: true, volume: d.displayName) { err in
+                if let err {
+                    self.busy.remove(d.bsdName)
+                    self.alert = "\(d.displayName)을(를) 꺼내지 못했습니다.\n\(err)"
+                    return
+                }
+                ejectNow()
             }
         }
     }
@@ -631,11 +751,11 @@ final class DiskStore: ObservableObject {
                                                 operation: box.operation, volume: box.volume)
     }
 
-    private static func callback(_ done: @escaping (String?) -> Void, _ volume: String, _ op: DiskOperation) -> UnsafeMutableRawPointer {
+    static func callback(_ done: @escaping (String?) -> Void, _ volume: String, _ op: DiskOperation) -> UnsafeMutableRawPointer {
         Unmanaged.passRetained(Box(done, volume, op)).toOpaque()
     }
 
-    private static let daDone: DADiskMountCallback = { _, dissenter, ctx in
+    static let daDone: DADiskMountCallback = { _, dissenter, ctx in
         let box = Unmanaged<Box>.fromOpaque(ctx!).takeRetainedValue()
         box.done(message(dissenter, box))
     }
@@ -644,8 +764,10 @@ final class DiskStore: ObservableObject {
         DADiskMount(disk, nil, DADiskMountOptions(kDADiskMountOptionDefault), daDone, callback(done, volume, .mount))
     }
 
-    static func unmount(_ disk: DADisk, whole: Bool, volume: String, done: @escaping (String?) -> Void) {
-        let opts = DADiskUnmountOptions(whole ? kDADiskUnmountOptionWhole : kDADiskUnmountOptionDefault)
+    static func unmount(_ disk: DADisk, whole: Bool, force: Bool = false, volume: String, done: @escaping (String?) -> Void) {
+        var o = whole ? kDADiskUnmountOptionWhole : kDADiskUnmountOptionDefault
+        if force { o |= kDADiskUnmountOptionForce }
+        let opts = DADiskUnmountOptions(o)
         DADiskUnmount(disk, opts, daDone, callback(done, volume, .unmount))
     }
 

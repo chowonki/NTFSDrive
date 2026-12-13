@@ -1,6 +1,7 @@
 import Foundation
 import FSKit
 import IOKit
+import IOKit.pwr_mgt
 import IOKit.storage
 import os
 
@@ -21,6 +22,24 @@ final class FSKitDevice: BlockDevice {
     /// straight to the device and `metadataFlush` fails with EIO.
     let maintenance: Bool
 
+    /// Set once the device answers "no such device" (the disk went away: unplugged, or the
+    /// USB bridge reset during sleep). From then on every read and write fails at once instead
+    /// of going to the dead resource again, so unmount and force-eject answer promptly.
+    private let goneLock = NSLock()
+    private var gone = false
+
+    private func failIfGone() throws {
+        if goneLock.withLock({ gone }) { throw POSIXError(.ENXIO) }
+    }
+
+    private func note(_ error: any Error) {
+        let e = error as NSError
+        if e.domain == NSPOSIXErrorDomain, e.code == Int(ENXIO) || e.code == Int(ENODEV) {
+            goneLock.withLock { gone = true }
+            log.error("device is gone; failing further I/O")
+        }
+    }
+
     init(_ r: FSBlockDeviceResource, maintenance: Bool = false) {
         resource = r
         self.maintenance = maintenance
@@ -30,6 +49,7 @@ final class FSKitDevice: BlockDevice {
     }
 
     func readAligned(at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer) throws {
+        try failIfGone()
         var done = 0
         while done < buffer.count {
             let n: Int
@@ -38,6 +58,7 @@ final class FSKitDevice: BlockDevice {
                                       startingAt: off_t(offset) + off_t(done), length: buffer.count - done)
             } catch {
                 log.error("read \(offset + UInt64(done)) +\(buffer.count - done) failed: \(String(describing: error), privacy: .public)")
+                note(error)
                 throw error
             }
             if n <= 0 { throw NTFSError.io("short read at \(offset)") }
@@ -46,6 +67,7 @@ final class FSKitDevice: BlockDevice {
     }
 
     func writeAligned(at offset: UInt64, from buffer: UnsafeRawBufferPointer) throws {
+        try failIfGone()
         var done = 0
         while done < buffer.count {
             let n: Int
@@ -54,6 +76,7 @@ final class FSKitDevice: BlockDevice {
                                        startingAt: off_t(offset) + off_t(done), length: buffer.count - done)
             } catch {
                 log.error("write \(offset + UInt64(done)) +\(buffer.count - done) failed: \(String(describing: error), privacy: .public)")
+                note(error)
                 throw error
             }
             if n <= 0 { throw NTFSError.io("short write at \(offset)") }
@@ -64,7 +87,9 @@ final class FSKitDevice: BlockDevice {
     /// Pushes everything written so far to the device (FSKit's resource cache flush).
     func flush() throws {
         if maintenance { return }
+        try failIfGone()
         do { try resource.metadataFlush() } catch {
+            note(error)
             log.error("metadataFlush failed: \(String(describing: error), privacy: .public)")
             throw error
         }
@@ -511,6 +536,15 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         let name = ntfs.volumeName.isEmpty ? "NTFS" : ntfs.volumeName
         super.init(volumeID: FSVolume.Identifier(uuid: UUID.ntfs(serial: serial)), volumeName: FSFileName(string: name))
         items[MFTRef.root] = root
+        SleepWatcher.shared.add(self)
+    }
+
+    /// Before the Mac sleeps: everything written so far goes to the disk and the volume is
+    /// marked clean again, as at unmount (files deleted while open keep it marked). A USB disk
+    /// that loses power or is reset during sleep then mounts writable afterwards instead of
+    /// "not cleanly unmounted"; the next change marks it again.
+    func prepareForSleep() {
+        do { try ntfs.finishWriting() } catch { log.error("before sleep: \(String(describing: error), privacy: .public)") }
     }
 
     private func locked<T>(_ body: () throws -> T) rethrows -> T { lock.lock(); defer { lock.unlock() }; return try body() }
@@ -603,7 +637,9 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         let total = ntfs.boot.totalClusters
         let free: UInt64 = locked {
             if let c = freeCache, Date().timeIntervalSince(c.0) < 2 { return c.1 }
-            let f = (try? ntfs.freeClusters()) ?? 0
+            // A read error (the disk going away) keeps the last value rather than reporting a
+            // full disk.
+            guard let f = try? ntfs.freeClusters() else { return freeCache?.1 ?? 0 }
             freeCache = (Date(), f)
             return f
         }
@@ -1071,6 +1107,65 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
             replyHandler(try ntfs.xattrNames(record: it.record, sequence: it.sequence).map { FSFileName(string: $0) }, nil)
         } catch {
             replyHandler(nil, xattrError(error, missing: .ENOENT))
+        }
+    }
+}
+
+// MARK: - Sleep
+
+/// Tells every loaded volume when the Mac is about to sleep (IOKit system power
+/// notifications), and lets the sleep go on once they have finished writing, or after 20
+/// seconds at most. If the registration isn't allowed, volumes simply aren't told.
+final class SleepWatcher: @unchecked Sendable {
+    static let shared = SleepWatcher()
+
+    private let queue = DispatchQueue(label: "com.chowonki.NTFSDrive.sleep")
+    private let lock = NSLock()
+    private let volumes = NSHashTable<NTFSFSVolume>.weakObjects()
+    private var rootPort: io_connect_t = 0
+    private var notifyPort: IONotificationPortRef?
+    private var notifier: io_object_t = 0
+
+    // iokit_common_msg(...) values; the C macros aren't imported into Swift.
+    private static let canSystemSleep: UInt32 = 0xE000_0270
+    private static let systemWillSleep: UInt32 = 0xE000_0280
+
+    func add(_ v: NTFSFSVolume) {
+        lock.withLock {
+            volumes.add(v)
+            if rootPort == 0 { register() }
+        }
+    }
+
+    private func register() {
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        rootPort = IORegisterForSystemPower(me, &notifyPort, { refcon, _, type, arg in
+            guard let refcon else { return }
+            Unmanaged<SleepWatcher>.fromOpaque(refcon).takeUnretainedValue().handle(type, arg)
+        }, &notifier)
+        guard rootPort != 0, let notifyPort else {
+            rootPort = 0
+            log.error("IORegisterForSystemPower failed: volumes won't be flushed before sleep")
+            return
+        }
+        IONotificationPortSetDispatchQueue(notifyPort, queue)
+    }
+
+    private func handle(_ type: UInt32, _ arg: UnsafeMutableRawPointer?) {
+        let id = Int(bitPattern: arg)
+        switch type {
+        case Self.canSystemSleep:
+            IOAllowPowerChange(rootPort, id)
+        case Self.systemWillSleep:
+            let all = lock.withLock { volumes.allObjects }
+            let group = DispatchGroup()
+            for v in all {
+                DispatchQueue.global(qos: .userInitiated).async(group: group) { v.prepareForSleep() }
+            }
+            if group.wait(timeout: .now() + 20) == .timedOut { log.error("before sleep: volumes still writing after 20 s") }
+            IOAllowPowerChange(rootPort, id)
+        default:
+            break
         }
     }
 }

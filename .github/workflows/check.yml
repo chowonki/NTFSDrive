@@ -1,0 +1,59 @@
+name: check
+
+# Compile and regression check only. Signed, notarized builds are made on the Mac
+# (FSExtension/build-app.sh); this workflow never publishes anything.
+on:
+  workflow_dispatch:
+  pull_request:
+
+jobs:
+  windows-like-image:
+    # An NTFS image that NTFS Drive didn't format itself (mkntfs, ntfs-3g's formatter), with
+    # files written by ntfs-3g, for the write test on macOS.
+    runs-on: ubuntu-24.04
+    steps:
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ntfs-3g
+      - run: |
+          truncate -s 1G foreign.img
+          mkntfs -F -Q -L Foreign -c 4096 foreign.img
+          mkdir -p src && yes "NTFS Drive" | head -c 2000000 > src/text.txt && echo hi > src/small.txt
+          ntfscp foreign.img src/text.txt /text.txt
+          ntfscp foreign.img src/small.txt /small.txt
+          ntfsls -l foreign.img
+      - uses: actions/upload-artifact@v4
+        with: { name: foreign-image, path: foreign.img }
+
+  macos:
+    needs: windows-like-image
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift --version && xcodebuild -version
+      - run: swift build -c release
+      - name: ntfstest
+        run: NTFSTEST_SKIP_NEWFS=1 .build/release/ntfstest
+      - uses: actions/download-artifact@v4
+        with: { name: foreign-image }
+      - name: write to a volume formatted by mkntfs
+        run: |
+          set -e
+          cli=.build/release/ntfscli
+          clean() { $cli foreign.img check | tee check.txt; test "$(tail -1 check.txt)" = clean; }
+          clean
+          head -c 300000000 /dev/urandom > big.bin
+          $cli foreign.img mkdir /dir
+          $cli foreign.img put big.bin /dir/big.bin
+          $cli foreign.img cat /dir/big.bin > back.bin
+          cmp big.bin back.bin
+          $cli foreign.img rm /text.txt
+          $cli foreign.img mv /small.txt /dir/small.txt
+          clean
+          $cli foreign.img rm /dir/big.bin
+          clean
+      - name: build the app and extension (unsigned)
+        working-directory: FSExtension
+        run: |
+          python3 gen_project.py
+          xcodebuild -project NTFSFS.xcodeproj -scheme NTFSDrive -configuration Debug \
+            -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" build | tail -40
+          test ${PIPESTATUS[0]} -eq 0

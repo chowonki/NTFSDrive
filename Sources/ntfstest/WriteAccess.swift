@@ -455,7 +455,7 @@ let writeAccessScenarios: [Scenario] = [
         // Nothing but the flag changed here (no stale entries): a few bytes of two records.
         let after = try contents(path)
         var changed = 0
-        before.withUnsafeBytes { a in after.withUnsafeBytes { b in
+        before.withUnsafeBytes { (a: UnsafeRawBufferPointer) in after.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
             for i in 0..<a.count where a[i] != b[i] { changed += 1 }
         } }
         try expect(changed > 0 && changed <= 16, "\(changed) bytes changed by clearing one flag")

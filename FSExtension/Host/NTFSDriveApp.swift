@@ -43,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct ContentView: View {
     @EnvironmentObject private var store: DiskStore
     @AppStorage("FullDiskAccessLater") private var fullDiskAccessLater = false
+    @State private var selectedDiskID: NTFSDisk.ID?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -64,14 +65,20 @@ struct ContentView: View {
             if store.disks.isEmpty {
                 EmptyState()
             } else {
-                List {
+                List(selection: $selectedDiskID) {
                     Section("NTFS 디스크") {
-                        ForEach(store.disks) { DiskRow(disk: $0) }
+                        ForEach(store.disks) { disk in
+                            DiskRow(disk: disk, selected: selectedDiskID == disk.id)
+                                .tag(disk.id)
+                        }
                     }
                 }
                 .listStyle(.inset)
             }
             Footer()
+        }
+        .onChange(of: store.disks.map(\.id)) { _, ids in
+            if let selectedDiskID, !ids.contains(selectedDiskID) { self.selectedDiskID = nil }
         }
         .alert("NTFS Drive", isPresented: Binding(get: { store.alert != nil }, set: { if !$0 { store.alert = nil } })) {
             Button("확인") { store.alert = nil }
@@ -188,6 +195,7 @@ struct FullDiskAccessBanner: View {
 struct DiskRow: View {
     @EnvironmentObject private var store: DiskStore
     let disk: NTFSDisk
+    let selected: Bool
     @State private var confirmRestore = false
 
     private var working: Bool { store.isWorking(disk) }
@@ -198,6 +206,17 @@ struct DiskRow: View {
                 .font(.system(size: 26))
                 .foregroundStyle(.secondary)
                 .frame(width: 34)
+                .overlay(alignment: .bottomTrailing) {
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 15, weight: .bold))
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.white, Color.accentColor)
+                            .background(.white, in: Circle())
+                            .offset(x: 4, y: 4)
+                    }
+                }
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(disk.displayName).font(.headline)
@@ -215,6 +234,8 @@ struct DiskRow: View {
             }
         }
         .padding(.vertical, 6)
+        .contentShape(Rectangle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .contextMenu { menuItems }
         .restoreWriteConfirmation(isPresented: $confirmRestore, disk: disk)
     }
@@ -244,7 +265,7 @@ struct DiskRow: View {
         case .other(let name) where disk.isThirdParty:
             return "\(name)이 맡고 있는 디스크입니다. NTFS Drive로 쓰려면 그 앱을 끄거나 지우세요."
         case .other(let name):
-            return disk.isMounted ? "\(name)로 연결되어 있습니다. ‘NTFS Drive로 연결’을 누르면 쓰기 가능 여부를 확인합니다." : "‘NTFS Drive로 연결’을 눌러 다시 연결하세요."
+            return disk.isMounted ? "\(name)로 연결되어 있습니다. ‘NTFS Drive로 연결’을 누르면 다시 연결해 쓰기 가능 여부를 확인합니다." : "‘연결’을 누르면 macOS가 디스크를 다시 연결합니다."
         case .unknown:
             return "NTFS 내용을 읽지 못했습니다. 확장이 꺼져 있거나 디스크가 손상됐을 수 있습니다."
         default:
@@ -258,10 +279,13 @@ struct DiskRow: View {
                 Button { store.open(disk) } label: { Image(systemName: "folder") }
                     .help("Finder에서 열기").accessibilityLabel("Finder에서 열기")
             }
-            if case .other = disk.driver, !disk.isThirdParty {
-                Button("NTFS Drive로 연결") { store.remount(disk) }
-            } else if !disk.isMounted, disk.driver == .ours {
+            if disk.canMount {
                 Button("연결") { store.mount(disk) }
+            } else if disk.isMounted, case .other = disk.driver, !disk.isThirdParty {
+                Button("NTFS Drive로 연결") { store.remount(disk) }
+            } else if disk.driver == .ours, disk.isMounted, disk.isReadOnly, disk.writeBlock == .device {
+                Button("다시 연결") { store.remount(disk) }
+                    .help("읽기 전용으로 연결된 디스크를 일반 모드로 다시 연결합니다.")
             }
             if canOfferRestore {
                 Button("쓰기 다시 허용…") { confirmRestore = true }
@@ -287,7 +311,7 @@ struct DiskRow: View {
         } else if disk.isMounted {
             Button("Finder에서 열기") { store.open(disk) }
             Button("연결 해제") { store.unmount(disk) }
-        } else if disk.driver == .ours {
+        } else if disk.canMount {
             Button("연결") { store.mount(disk) }
         }
         if !working, disk.driver == .ours { Button("검사") { store.check(disk) }.disabled(store.checking != nil) }

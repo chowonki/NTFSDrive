@@ -23,12 +23,13 @@ struct NTFSDisk: Identifiable, Equatable {
     let isInternal: Bool
     let protocolName: String?
     let model: String?
-    var isReadOnly = false
+    var isReadOnly = true  // conservative until the current mount's status arrives
     /// Why the extension refuses changes on this mount (nil: it doesn't, or didn't say).
     var writeBlock: HostLogic.WriteBlock?
     var freeBytes: Int64?
 
     var isMounted: Bool { mountURL != nil }
+    var canMount: Bool { !isMounted && driver != .unknown && !isThirdParty }
     /// Recognized by another vendor's NTFS file system rather than macOS's own.
     var isThirdParty: Bool { if case .other(let n) = driver { return n.hasPrefix("다른 NTFS 앱") }; return false }
     var displayName: String { name.isEmpty ? "이름 없는 NTFS" : name }
@@ -80,16 +81,11 @@ final class DiskStore: ObservableObject {
 
     private let session: DASession
     private var raw: [String: DADisk] = [:]
-    // Only remove the empty folders we created. Never descend into a mount point.
-    private var mountFolders: [String: URL] = [:]
+    private var volumeQueries: [String: UUID] = [:]
+    private let mountRequest: (String, Bool) async -> String?
 
-    private func releaseMountFolder(_ bsd: String) {
-        if let folder = mountFolders[bsd], rmdir(folder.path) == 0 || errno == ENOENT {
-            mountFolders[bsd] = nil
-        }
-    }
-
-    init() {
+    init(mountRequest: @escaping (String, Bool) async -> String? = DiskStore.systemMount) {
+        self.mountRequest = mountRequest
         session = DASessionCreate(kCFAllocatorDefault)!
         DASessionSetDispatchQueue(session, .main)
         let ctx = Unmanaged.passUnretained(self).toOpaque()
@@ -113,6 +109,7 @@ final class DiskStore: ObservableObject {
 
     private func update(_ disk: DADisk) {
         guard let bsd = DADiskGetBSDName(disk).map({ String(cString: $0) }) else { return }
+        volumeQueries[bsd] = nil
         guard var d = Self.describe(disk, bsd: bsd) else {
             if raw.removeValue(forKey: bsd) != nil { disks.removeAll { $0.bsdName == bsd } }
             return
@@ -121,8 +118,6 @@ final class DiskStore: ObservableObject {
         if let i = disks.firstIndex(where: { $0.bsdName == bsd }) {
             if disks[i].mountURL == d.mountURL, disks[i].driver == d.driver {
                 d.isReadOnly = disks[i].isReadOnly; d.writeBlock = disks[i].writeBlock; d.freeBytes = disks[i].freeBytes
-            } else if disks[i].mountURL != nil {
-                releaseMountFolder(bsd)
             }
             disks[i] = d
         } else {
@@ -138,7 +133,7 @@ final class DiskStore: ObservableObject {
     private func remove(_ disk: DADisk) {
         guard let bsd = DADiskGetBSDName(disk).map({ String(cString: $0) }) else { return }
         raw[bsd] = nil
-        releaseMountFolder(bsd)
+        volumeQueries[bsd] = nil
         disks.removeAll { $0.bsdName == bsd }
         busy.remove(bsd)
     }
@@ -179,11 +174,15 @@ final class DiskStore: ObservableObject {
     /// refusing changes from an extended attribute it answers), which for an FSKit volume is a call
     /// into the extension: done off the main thread so a busy volume can't freeze the window.
     private func refreshVolumeInfo(_ bsd: String, _ url: URL) {
+        // A read-only fallback and a successful retry can reuse the same /Volumes path.
+        let query = UUID()
+        volumeQueries[bsd] = query
         Task.detached {
             // Read through a fresh URL: the stored one would return its cached first values.
             let (readOnly, free, block) = HostLogic.volumeInfo(url)
             await MainActor.run {
-                guard let i = self.disks.firstIndex(where: { $0.bsdName == bsd }), self.disks[i].mountURL == url else { return }
+                guard self.volumeQueries[bsd] == query,
+                      let i = self.disks.firstIndex(where: { $0.bsdName == bsd }), self.disks[i].mountURL == url else { return }
                 self.disks[i].isReadOnly = readOnly
                 self.disks[i].writeBlock = block
                 self.disks[i].freeBytes = free
@@ -250,12 +249,8 @@ final class DiskStore: ObservableObject {
     }
 
     func mount(_ d: NTFSDisk) {
-        guard !isWorking(d), let disk = raw[d.bsdName] else { return }
-        busy.insert(d.bsdName)
-        Self.mount(disk, volume: d.displayName) { [weak self] err in
-            self?.busy.remove(d.bsdName)
-            if let err { self?.alert = "\(d.displayName)을(를) 연결하지 못했습니다.\n\(err)" }
-        }
+        guard d.canMount else { return }
+        connect(d, switching: false)
     }
 
     func unmount(_ d: NTFSDisk, completion: ((Bool) -> Void)? = nil) {
@@ -294,71 +289,71 @@ final class DiskStore: ObservableObject {
         return IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS ? id : nil
     }
 
-    /// DADiskMount leaves the driver choice to Disk Arbitration. Only the explicit
-    /// "NTFS Drive로 연결" action requests the FSKit module by name.
+    /// A direct user-space mount of a physical device can fail even when an image works.
+    /// Let Disk Arbitration re-probe the partition and choose its /Volumes mount point.
+    nonisolated static func systemMount(_ bsd: String, _ readOnly: Bool) async -> String? {
+        do {
+            let args = readOnly ? ["mount", "readOnly", bsd] : ["mount", bsd]
+            let result = try run("/usr/sbin/diskutil", args)
+            guard result.status != 0 else { return nil }
+            let output = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            return output.isEmpty ? "디스크 연결 오류 \(result.status)" : output
+        } catch { return error.localizedDescription }
+    }
+
     func remount(_ d: NTFSDisk) {
-        guard !isWorking(d), let disk = raw[d.bsdName] else { return }
+        guard d.isMounted else { return mount(d) }
         guard extensionState == .enabled else {
             alert = "파일 시스템 확장에서 NTFS Drive가 켜져 있는지 확인하세요."
             refreshExtensionState()
             return
         }
+        connect(d, switching: true)
+    }
+
+    private func connect(_ d: NTFSDisk, switching: Bool) {
+        guard !isWorking(d), !d.isThirdParty, let disk = raw[d.bsdName] else { return }
         guard let id = Self.mediaID(disk) else { alert = "선택한 디스크를 확인할 수 없습니다."; return }
         let connect: (Bool) -> Void = { [weak self] ok in
             guard ok, let self else { return }
             self.busy.insert(d.bsdName)
-            Task { await self.mountWithExtension(d, mediaID: id) }
+            Task { await self.mountAndVerify(d, mediaID: id, switching: switching) }
         }
         if d.isMounted { unmount(d, completion: connect) } else { connect(true) }
     }
 
-    private func mountWithExtension(_ d: NTFSDisk, mediaID: UInt64) async {
+    private func mountAndVerify(_ d: NTFSDisk, mediaID: UInt64, switching: Bool) async {
         let bsd = d.bsdName
         defer { busy.remove(bsd) }
-        func currentDisk() -> DADisk? {
+        func current() -> NTFSDisk? {
             guard let disk = DADiskCreateFromBSDName(nil, session, bsd),
-                  Self.mediaID(disk) == mediaID else { return nil }
-            return disk
+                  Self.mediaID(disk) == mediaID, let state = Self.describe(disk, bsd: bsd),
+                  state.size == d.size else { return nil }
+            if state.isMounted { update(disk) }
+            return state
         }
-        guard let disk = currentDisk(), let before = Self.describe(disk, bsd: bsd),
-              before.size == d.size, !before.isMounted else {
-            alert = "디스크가 바뀌었거나 이미 연결되어 다시 연결하지 않았습니다."
-            return
-        }
-        do {
-            // A unique user-owned directory avoids an administrator prompt for /Volumes.
-            // Never use the on-disk label as a path or a shell argument.
-            let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                                   appropriateFor: nil, create: true)
-            let folder = base.appendingPathComponent("NTFS Drive/Volumes/\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
-            defer { if mountFolders[bsd] != folder { _ = rmdir(folder.path) } }
-            let result = try await Task.detached {
-                try Self.run("/sbin/mount", ["-F", "-k", "-t", Self.fsShortName, "-o", "nosuid,nodev",
-                                             "/dev/\(bsd)", folder.path])
-            }.value
-            guard result.status == 0 else {
-                alert = "‘\(d.displayName)’을 NTFS Drive로 연결하지 못했습니다.\n\(result.output.trimmingCharacters(in: .whitespacesAndNewlines))"
+        // Never dismount a working fallback just because another driver won the probe.
+        // Verify the same IOMedia again before retrying in read-only mode.
+        var failure = "연결 위치를 확인할 수 없습니다."
+        for readOnly in [false, true] {
+            guard let before = current() else {
+                alert = "‘\(d.displayName)’ 디스크가 분리되었거나 바뀌어 다시 연결하지 않았습니다."
                 return
             }
-            mountFolders[bsd] = folder
-            // A successful process exit (or an NTFS probe) alone does not identify the
-            // mounted driver. Allow Disk Arbitration time to publish the actual mount.
-            for _ in 0..<20 {
-                guard let current = currentDisk() else { break }
-                if let mounted = Self.describe(current, bsd: bsd), let url = mounted.mountURL {
-                    update(current)
-                    if mounted.driver == .ours, url.standardizedFileURL.path == folder.standardizedFileURL.path {
-                        return
-                    }
+            let error = before.isMounted ? nil : await mountRequest(bsd, readOnly)
+            for attempt in 0..<20 {
+                if attempt > 0 { try? await Task.sleep(for: .milliseconds(100)) }
+                guard let mounted = current(), mounted.isMounted else { continue }
+                if readOnly && !before.isMounted && error == nil {
+                    alert = "‘\(d.displayName)’을 읽기 전용으로 복구했습니다.\n\(failure)"
+                } else if switching && mounted.driver != .ours {
+                    alert = "‘\(d.displayName)’은 macOS에서 연결했지만 NTFS Drive로 전환되지 않았습니다. 파일 시스템 확장 설정을 확인하세요."
                 }
-                try await Task.sleep(for: .milliseconds(100))
+                return
             }
-            releaseMountFolder(bsd)
-            alert = "‘\(d.displayName)’이 NTFS Drive로 연결됐는지 확인할 수 없습니다. 연결 상태와 파일 시스템 확장 설정을 확인하세요."
-        } catch {
-            alert = "‘\(d.displayName)’을 연결하지 못했습니다.\n\(error.localizedDescription)"
+            if readOnly {
+                alert = "‘\(d.displayName)’을 연결하지 못했습니다.\n\(failure)\n읽기 전용 연결도 실패했습니다. \(error ?? "")"
+            } else if let error { failure = error }
         }
     }
 

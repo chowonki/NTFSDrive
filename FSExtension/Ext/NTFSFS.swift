@@ -574,7 +574,7 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         a.modifyTime = NTFSTime.toTimespec(f.modified)
         a.changeTime = NTFSTime.toTimespec(f.changed)
         a.accessTime = NTFSTime.toTimespec(f.accessed)
-        a.flags = MacFlags.flags(fileAttributes: f.fileAttributes, isDirectory: f.isDirectory)
+        a.flags = MacFlags.flags(fileAttributes: f.fileAttributes, isDirectory: f.isDirectory, isRoot: f.record == MFTRef.root)
         return a
     }
 

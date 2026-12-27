@@ -271,6 +271,15 @@ let macSupportScenarios: [Scenario] = [
         // A Windows read-only folder (customized) isn't shown as locked.
         try v.setFileAttributes(record: d.record, set: FileAttr.readOnly, clear: 0)
         try expect(MacFlags.flags(fileAttributes: try v.file(d.record).fileAttributes, isDirectory: true) == MacFlags.hidden, "folder read-only shown")
+        // The root is hidden for Windows on every volume; shown hidden, the volume would be
+        // missing from the Finder desktop. Its attribute stays whatever flags are set.
+        let rootAttrs = try v.file(MFTRef.root).fileAttributes
+        try expect(rootAttrs & FileAttr.hidden != 0, "formatted root not hidden for Windows")
+        try expect(MacFlags.flags(fileAttributes: rootAttrs, isDirectory: true, isRoot: true) == 0, "root shown hidden")
+        try v.setMacFlags(record: MFTRef.root, flags: 0)
+        try expect(try v.file(MFTRef.root).fileAttributes == rootAttrs, "root attributes changed by clearing flags")
+        try v.setMacFlags(record: MFTRef.root, flags: MacFlags.hidden)
+        try expect(try v.file(MFTRef.root).fileAttributes == rootAttrs, "root attributes changed by hiding it")
 
         let t2010 = NTFSTime.from(timespec(tv_sec: 1_262_304_000, tv_nsec: 0))
         let t2020 = NTFSTime.from(timespec(tv_sec: 1_577_836_800, tv_nsec: 0))

@@ -92,7 +92,10 @@ public final class DirectoryCookies {
 }
 
 /// BSD file flags (st_flags) and the NTFS file attributes they map to.
-///   UF_HIDDEN    ↔ FILE_ATTRIBUTE_HIDDEN (files and folders)
+///   UF_HIDDEN    ↔ FILE_ATTRIBUTE_HIDDEN (files and folders). Not the volume's root folder:
+///                  Windows marks it hidden and system on every volume, and a hidden root
+///                  keeps the volume off the Finder desktop. It is never reported hidden,
+///                  and the attribute is left as it is.
 ///   UF_IMMUTABLE → FILE_ATTRIBUTE_READONLY (files only: Finder's "Locked" and `chflags uchg`
 ///                  make a file read-only for Windows too). It is not reported back: Windows,
 ///                  Git for Windows (.git/objects) and copies from CDs mark many files
@@ -111,8 +114,8 @@ public enum MacFlags {
     /// UF_APPEND, UF_OPAQUE, SF_IMMUTABLE, SF_APPEND, SF_NOUNLINK.
     static let unsupportedProtections: UInt32 = 0x0000_0004 | 0x0000_0008 | 0x0002_0000 | 0x0004_0000 | 0x0010_0000
 
-    public static func flags(fileAttributes a: UInt32, isDirectory: Bool) -> UInt32 {
-        a & FileAttr.hidden != 0 ? hidden : 0
+    public static func flags(fileAttributes a: UInt32, isDirectory: Bool, isRoot: Bool = false) -> UInt32 {
+        !isRoot && a & FileAttr.hidden != 0 ? hidden : 0
     }
 }
 
@@ -132,7 +135,9 @@ extension NTFSVolume {
             throw NTFSError.unsupported("file flags 0x\(String(flags, radix: 16))")
         }
         var set: UInt32 = 0, clear: UInt32 = 0
-        if flags & MacFlags.hidden != 0 { set |= FileAttr.hidden } else { clear |= FileAttr.hidden }
+        if record == MFTRef.root {
+            // Never shown as hidden, so a request without it says nothing (see `MacFlags`).
+        } else if flags & MacFlags.hidden != 0 { set |= FileAttr.hidden } else { clear |= FileAttr.hidden }
         // Locking makes a file read-only. A request without UF_IMMUTABLE leaves READONLY alone:
         // it is never reported as UF_IMMUTABLE, so its absence says nothing (chmod clears it).
         if !f.isDirectory, flags & MacFlags.immutable != 0 { set |= FileAttr.readOnly }

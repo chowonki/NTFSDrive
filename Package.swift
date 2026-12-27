@@ -12,7 +12,7 @@ let package = Package(
         // Regression scenarios on small formatted image files (run: .build/release/ntfstest).
         // The host app's UI-free helpers (FSExtension/Host/HostLogic.swift), for ntfstest.
         .target(name: "HostLogic", path: "FSExtension/Host", exclude: ["AppIcon.icns", "DiskStore.swift",
-                "Host.entitlements", "Info.plist", "NTFSDriveApp.swift"], sources: ["HostLogic.swift"],
+                "Host.entitlements", "Info.plist", "NTFSDriveApp.swift", "PanelView.swift"], sources: ["HostLogic.swift"],
                 swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(name: "ntfstest", dependencies: ["NTFSCore", "HostLogic"], swiftSettings: [.swiftLanguageMode(.v5)]),
     ]

@@ -1,34 +1,55 @@
 import AppKit
+import Combine
+import ServiceManagement
 import SwiftUI
 
-@main
-struct NTFSDriveApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var store = DiskStore.shared
+// NTFS Drive is a menu bar app (LSUIElement): no Dock icon and no main window. The status item
+// opens a panel with the disk list; alerts and results come up as their own windows, since the
+// work they report (a check, a mount) usually ends after the panel has closed.
 
-    var body: some Scene {
-        Window("NTFS Drive", id: "main") {
-            ContentView()
-                .environmentObject(store)
-                .frame(minWidth: 560, minHeight: 420)
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                    store.refreshExtensionState()
-                    store.refreshVolumes()
-                    store.refreshFormatSupport()
-                    store.refreshFullDiskAccess()
-                }
-        }
-        .defaultSize(width: 620, height: 520)
-        .windowResizability(.contentMinSize)
+@main
+enum NTFSDriveMain {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        withExtendedLifetime(delegate) { app.run() }
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    // While a check or mount/unmount is running, quitting would leave the disk unmounted.
-    @MainActor func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !DiskStore.shared.hasActiveWork }
+    private var controller: AppController?
 
-    @MainActor func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Opened at login the app stays quiet in the menu bar; opened by the user (or by the
+        // installer, to show how to turn the extension on) it shows its panel.
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let atLogin = event?.eventID == kAEOpenApplication
+            && event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        NSApp.mainMenu = Self.mainMenu()
+        let controller = AppController(store: DiskStore.shared)
+        self.controller = controller
+        if !atLogin {
+            // The status item gets its place in the menu bar after launch has finished.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { controller.showPanel() }
+        }
+    }
+
+    /// Opening the app again while it runs (Finder, Spotlight, Launchpad) shows the panel.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        controller?.showPanel()
+        return false
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    // While a check or mount/unmount is running, quitting would leave the disk unmounted.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard DiskStore.shared.hasActiveWork else { return .terminateNow }
+        controller?.closePanel()
+        NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = "디스크 작업이 진행 중입니다"
         a.informativeText = "지금 끝내면 검사 중인 디스크가 연결 해제된 채로 남을 수 있습니다."
@@ -36,460 +57,462 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         a.addButton(withTitle: "끝내기")
         return a.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
     }
-}
 
-// MARK: - Main view
-
-struct ContentView: View {
-    @EnvironmentObject private var store: DiskStore
-    @AppStorage("FullDiskAccessLater") private var fullDiskAccessLater = false
-    @State private var selectedDiskID: NTFSDisk.ID?
-
-    var body: some View {
-        VStack(spacing: 0) {
-            if !Bundle.main.bundlePath.hasPrefix("/Applications/") {
-                Label("‘응용 프로그램’ 폴더로 옮긴 뒤 실행하세요. 다른 곳(디스크 이미지, 다운로드 폴더)에서 실행하면 확장이 제대로 동작하지 않습니다.",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .padding([.horizontal, .top], 16)
-            }
-            ExtensionBanner()
-                .padding([.horizontal, .top], 16)
-                .padding(.bottom, 8)
-            if store.extensionState == .enabled && !store.fullDiskAccess && !fullDiskAccessLater {
-                FullDiskAccessBanner(later: $fullDiskAccessLater)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-            }
-            if store.disks.isEmpty {
-                EmptyState()
-            } else {
-                List(selection: $selectedDiskID) {
-                    Section("NTFS 디스크") {
-                        ForEach(store.disks) { disk in
-                            DiskRow(disk: disk, selected: selectedDiskID == disk.id)
-                                .tag(disk.id)
-                        }
-                    }
-                }
-                .listStyle(.inset)
-            }
-            Footer()
+    /// An app without a Dock icon shows no menu bar of its own, but its windows still take their
+    /// key equivalents from the main menu (⌘C in a check's output, ⌘W, ⌘Q).
+    private static func mainMenu() -> NSMenu {
+        let main = NSMenu()
+        func add(_ title: String, _ items: [NSMenuItem]) {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let menu = NSMenu(title: title)
+            items.forEach(menu.addItem)
+            item.submenu = menu
+            main.addItem(item)
         }
-        .onChange(of: store.disks.map(\.id)) { _, ids in
-            if let selectedDiskID, !ids.contains(selectedDiskID) { self.selectedDiskID = nil }
-        }
-        .alert("NTFS Drive", isPresented: Binding(get: { store.alert != nil }, set: { if !$0 { store.alert = nil } })) {
-            Button("확인") { store.alert = nil }
-        } message: {
-            Text(store.alert ?? "")
-        }
-        .alert("디스크가 연결 해제된 상태입니다",
-               isPresented: Binding(get: { store.mountOffer != nil }, set: { if !$0 { store.mountOffer = nil } }),
-               presenting: store.mountOffer) { offer in
-            Button("연결") { store.mountOffer = nil; store.mount(bsdName: offer.id) }
-            Button("닫기", role: .cancel) { store.mountOffer = nil }
-        } message: { offer in
-            Text(offer.message)
-        }
-        .alert("전체 디스크 접근 권한이 필요합니다", isPresented: $store.needsFullDiskAccess) {
-            Button("설정 열기") { DiskStore.openFullDiskAccessSettings() }
-            Button("취소", role: .cancel) {}
-        } message: {
-            Text("macOS는 관리자 권한이 있어도 전체 디스크 접근 권한이 있는 앱만 디스크를 직접 검사할 수 있게 합니다. 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근 권한에서 NTFS Drive를 켠 뒤, 앱을 다시 열고 시도하세요. 디스크는 아직 건드리지 않았습니다.")
-        }
-        .sheet(item: $store.checkResult) { result in
-            ResultSheet(title: "\(result.disk) \(result.title)", ok: result.ok, summary: result.summary, output: result.output,
-                        restorable: result.restorable)
-        }
-        .sheet(isPresented: $store.formatSetupShown) { FormatSetupSheet() }
-        .toolbar {
-            ToolbarItem {
-                Button { store.formatWithDiskUtility() } label: {
-                    Label("디스크 유틸리티에서 NTFS로 포맷…", systemImage: "externaldrive.badge.plus")
-                }
-                .help("디스크 유틸리티에서 디스크를 NTFS로 포맷")
-            }
-        }
+        add("NTFS Drive", [
+            NSMenuItem(title: "NTFS Drive 정보", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""),
+            .separator(),
+            NSMenuItem(title: "NTFS Drive 끝내기", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"),
+        ])
+        add("편집", [
+            NSMenuItem(title: "복사하기", action: #selector(NSText.copy(_:)), keyEquivalent: "c"),
+            NSMenuItem(title: "전체 선택", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"),
+        ])
+        add("윈도우", [
+            NSMenuItem(title: "닫기", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"),
+        ])
+        return main
     }
 }
 
-// MARK: - Extension status
+// MARK: - Menu bar item, panel and windows
 
-struct ExtensionBanner: View {
-    @EnvironmentObject private var store: DiskStore
+/// Owns the status item and everything the app shows: the panel under the status item, the
+/// alerts `DiskStore` asks for, and the result and format windows.
+@MainActor
+final class AppController: NSObject, ObservableObject, NSPopoverDelegate, NSWindowDelegate {
+    let store: DiskStore
+    /// "로그인할 때 열기" as the system has it now (re-read whenever the panel opens).
+    @Published private(set) var launchAtLogin = false
 
-    var body: some View {
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let popover = NSPopover()
+    private var refreshTimer: Timer?
+    private var subscriptions: Set<AnyCancellable> = []
+    private var knownDisks: Set<String> = []
+
+    private enum WindowKind: Hashable { case panel, result, format }
+    private var windows: [WindowKind: NSWindow] = [:]
+
+    init(store: DiskStore) {
+        self.store = store
+        super.init()
+        statusItem.autosaveName = "NTFSDriveStatusItem"
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.setAccessibilityTitle("NTFS Drive")
+        }
+        popover.behavior = .transient
+        popover.delegate = self
+        let host = NSHostingController(rootView: panelView())
+        host.sizingOptions = .preferredContentSize
+        popover.contentViewController = host
+        refreshLaunchAtLogin()
+        updateStatusItem()
+        observeStore()
+        // The icon also tells the state while the panel is closed. The switches it depends on
+        // are in System Settings (re-read when the user leaves it); what a mounted volume allows
+        // has no notification at all (re-read now and then, and after sleep).
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.publisher(for: NSWorkspace.didDeactivateApplicationNotification)
+            .filter { ($0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier == "com.apple.systempreferences" }
+            .merge(with: workspace.publisher(for: NSWorkspace.didWakeNotification))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.refresh() } }
+            .store(in: &subscriptions)
+        let slow = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.store.refreshVolumes() }
+        }
+        slow.tolerance = 10
+        RunLoop.main.add(slow, forMode: .common)
+    }
+
+    private func panelView() -> some View {
+        PanelView().environmentObject(store).environmentObject(self)
+    }
+
+    // MARK: Status item
+
+    @objc private func statusItemClicked(_ sender: Any?) {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+            showStatusMenu()
+        } else if popover.isShown {
+            popover.performClose(nil)
+        } else {
+            showPanel()
+        }
+    }
+
+    /// The secondary-click menu: what stays reachable without opening the panel.
+    private func showStatusMenu() {
+        closePanel()
+        refreshLaunchAtLogin()
+        let menu = NSMenu()
+        func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
+            let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            i.target = self
+            return i
+        }
+        menu.addItem(item("NTFS 디스크 보기", #selector(menuShowPanel)))
+        menu.addItem(item("디스크 유틸리티에서 NTFS로 포맷…", #selector(menuFormat)))
+        menu.addItem(.separator())
+        let login = item("로그인할 때 열기", #selector(menuToggleLaunchAtLogin))
+        login.state = launchAtLogin ? .on : .off
+        menu.addItem(login)
+        menu.addItem(.separator())
+        menu.addItem(item("NTFS Drive 정보", #selector(menuAbout)))
+        menu.addItem(item("NTFS Drive 끝내기", #selector(menuQuit), key: "q"))
+        // A status item with a menu shows it on every click: it is set only for this one.
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    @objc private func menuShowPanel() { showPanel() }
+    @objc private func menuFormat() { formatWithDiskUtility() }
+    @objc private func menuToggleLaunchAtLogin() { setLaunchAtLogin(!launchAtLogin) }
+    @objc private func menuAbout() { showAbout() }
+    @objc private func menuQuit() { quit() }
+
+    /// The icon tells the one thing worth knowing at a glance: whether NTFS disks can be written.
+    private func updateStatusItem() {
+        let mounted = store.disks.filter(\.isMounted)
+        let writable = mounted.filter {
+            $0.driver == .ours && !HostLogic.writeState(mountedReadOnly: $0.isReadOnly, block: $0.writeBlock).readOnly
+        }
+        let symbol: String, tip: String
         switch store.extensionState {
-        case .enabled:
-            Label {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("NTFS Drive가 켜져 있습니다").font(.headline)
-                    Text("NTFS 디스크를 연결하면 자동으로 읽기·쓰기로 연결됩니다.")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-            } icon: {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.title2)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        case .unknown:
-            ProgressView().controlSize(.small).frame(maxWidth: .infinity, alignment: .leading)
         case .disabled, .missing:
-            VStack(alignment: .leading, spacing: 10) {
-                Label {
-                    Text("NTFS Drive 확장을 켜 주세요").font(.headline)
-                } icon: {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.title2)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("1. 아래 버튼으로 시스템 설정의 ‘파일 시스템 확장 프로그램’을 엽니다.")
-                    Text("2. 목록에서 NTFS Drive를 켜고 ‘완료’를 누릅니다.")
-                }
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                HStack {
-                    Button("시스템 설정 열기") { DiskStore.openExtensionSettings() }
-                        .buttonStyle(.borderedProminent)
-                    Button("다시 확인") { store.refreshExtensionState() }
-                }
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
-        }
-    }
-}
-
-/// Asks for Full Disk Access, which the disk check needs (macOS has no prompt for it: the user
-/// turns it on in System Settings).
-struct FullDiskAccessBanner: View {
-    @Binding var later: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("전체 디스크 접근 권한을 켜 주세요").font(.headline)
-                    Text("디스크 검사에 필요합니다. 시스템 설정 › 개인정보 보호 및 보안 › 전체 디스크 접근 권한에서 NTFS Drive를 켜세요. 목록에 없으면 + 버튼으로 응용 프로그램 폴더의 NTFS Drive를 추가합니다.")
-                        .font(.callout).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            } icon: {
-                Image(systemName: "lock.shield").foregroundStyle(.blue).font(.title2)
-            }
-            HStack {
-                Button("시스템 설정 열기") { DiskStore.openFullDiskAccessSettings() }
-                    .buttonStyle(.borderedProminent)
-                Button("나중에") { later = true }
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-    }
-}
-
-// MARK: - Disk rows
-
-struct DiskRow: View {
-    @EnvironmentObject private var store: DiskStore
-    let disk: NTFSDisk
-    let selected: Bool
-    @State private var confirmRestore = false
-
-    private var working: Bool { store.isWorking(disk) }
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: disk.isInternal ? "internaldrive" : "externaldrive")
-                .font(.system(size: 26))
-                .foregroundStyle(.secondary)
-                .frame(width: 34)
-                .overlay(alignment: .bottomTrailing) {
-                    if selected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 15, weight: .bold))
-                            .symbolRenderingMode(.palette)
-                            .foregroundStyle(.white, Color.accentColor)
-                            .background(.white, in: Circle())
-                            .offset(x: 4, y: 4)
-                    }
-                }
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(disk.displayName).font(.headline)
-                    StatusBadge(disk: disk)
-                }
-                Text(details).font(.caption).foregroundStyle(.secondary)
-                if let note { Text(note).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
-            }
-            Spacer(minLength: 8)
-            if working {
-                ProgressView().controlSize(.small)
-                if store.checking == disk.bsdName { Text("검사 중…").font(.caption).foregroundStyle(.secondary) }
-            } else {
-                actions
-            }
-        }
-        .padding(.vertical, 6)
-        .contentShape(Rectangle())
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .contextMenu { menuItems }
-        .restoreWriteConfirmation(isPresented: $confirmRestore, disk: disk)
-    }
-
-    /// What a volume mounted by us allows (nil otherwise): the extension refuses changes on a
-    /// volume it mounts read-write, so its own reason counts besides the mount's read-only flag.
-    private var writeState: (readOnly: Bool, note: String?, offerRestore: Bool)? {
-        guard disk.driver == .ours, disk.isMounted else { return nil }
-        return HostLogic.writeState(mountedReadOnly: disk.isReadOnly, block: disk.writeBlock)
-    }
-
-    /// Mounted by us with the "not cleanly unmounted" mark: "쓰기 다시 허용" is offered (the
-    /// check decides whether it may).
-    private var canOfferRestore: Bool { writeState?.offerRestore == true }
-
-    private var details: String {
-        var parts = [disk.bsdName, ByteCountFormatter.string(fromByteCount: disk.size, countStyle: .file)]
-        if let free = disk.freeBytes { parts.append("\(ByteCountFormatter.string(fromByteCount: free, countStyle: .file)) 남음") }
-        if let p = disk.protocolName, !p.isEmpty { parts.append(p) }
-        return parts.joined(separator: " · ")
-    }
-
-    private var note: String? {
-        switch disk.driver {
-        case .ours where disk.isMounted:
-            return writeState?.note
-        case .other(let name) where disk.isThirdParty:
-            return "\(name)이 맡고 있는 디스크입니다. NTFS Drive로 쓰려면 그 앱을 끄거나 지우세요."
-        case .other(let name):
-            return disk.isMounted ? "\(name)로 연결되어 있습니다. ‘NTFS Drive로 연결’을 누르면 다시 연결해 쓰기 가능 여부를 확인합니다." : "‘연결’을 누르면 macOS가 디스크를 다시 연결합니다."
-        case .unknown:
-            return "NTFS 내용을 읽지 못했습니다. 확장이 꺼져 있거나 디스크가 손상됐을 수 있습니다."
+            symbol = "externaldrive.badge.xmark"
+            tip = "NTFS Drive 확장이 꺼져 있습니다"
         default:
-            return nil
+            if mounted.isEmpty {
+                symbol = "externaldrive"
+                tip = store.disks.isEmpty ? "연결된 NTFS 디스크 없음" : "NTFS 디스크 \(store.disks.count)개 (연결 안 됨)"
+            } else if writable.count == mounted.count {
+                symbol = "externaldrive.fill"
+                tip = "NTFS 디스크 \(mounted.count)개 · 읽기·쓰기"
+            } else {
+                symbol = "externaldrive.badge.exclamationmark"
+                tip = "NTFS 디스크 \(mounted.count)개 · 읽기 전용 \(mounted.count - writable.count)개"
+            }
+        }
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
+            ?? NSImage(systemSymbolName: "externaldrive", accessibilityDescription: tip)
+        image?.isTemplate = true
+        statusItem.button?.image = image
+        statusItem.button?.toolTip = "NTFS Drive — \(tip)"
+    }
+
+    // MARK: Panel
+
+    /// Shows the disk panel under the status item. When the item has no place in the menu bar
+    /// (the user turned it off in System Settings, or the menu bar is full), the same panel
+    /// opens as a window so the app is never unreachable.
+    func showPanel() {
+        refresh()
+        NSApp.activate(ignoringOtherApps: true)
+        if let button = statusItem.button, statusItem.isVisible, let w = button.window, w.isVisible,
+           w.screen != nil, w.frame.width > 0 {
+            if let panel = windows[.panel] { windows[.panel] = nil; panel.close() }
+            if !popover.isShown {
+                popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            }
+            popover.contentViewController?.view.window?.makeKey()
+        } else {
+            showWindow(.panel, title: "NTFS Drive", content: panelView())
+        }
+        startRefreshing()
+    }
+
+    /// Closes the panel under the status item. The window that stands in for it when the status
+    /// item has no place stays: nothing else on screen could bring it back.
+    func closePanel() {
+        if popover.isShown { popover.performClose(nil) }
+        if windows[.panel] == nil { stopRefreshing() }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if windows[.panel] == nil { stopRefreshing() }
+    }
+
+    /// What Disk Arbitration doesn't report (free space, the read-only state, the extension's
+    /// and Full Disk Access's switches in System Settings) is read again while the panel shows.
+    private func refresh() {
+        store.refreshExtensionState()
+        store.refreshVolumes()
+        store.refreshFormatSupport()
+        store.refreshFullDiskAccess()
+        refreshLaunchAtLogin()
+    }
+
+    private func startRefreshing() {
+        guard refreshTimer == nil else { return }
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.store.refreshVolumes()
+                // The user comes back from System Settings to a panel that is still open.
+                if self.store.extensionState != .enabled { self.store.refreshExtensionState() }
+                if !self.store.fullDiskAccess { self.store.refreshFullDiskAccess() }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        refreshTimer = timer
+    }
+
+    private func stopRefreshing() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+    }
+
+    // MARK: Actions of the panel and the menu
+
+    func open(_ disk: NTFSDisk) {
+        closePanel()
+        store.open(disk)
+    }
+
+    func formatWithDiskUtility() {
+        closePanel()
+        store.formatWithDiskUtility()
+    }
+
+    func openExtensionSettings() {
+        closePanel()
+        DiskStore.openExtensionSettings()
+    }
+
+    func openFullDiskAccessSettings() {
+        closePanel()
+        DiskStore.openFullDiskAccessSettings()
+    }
+
+    func showAbout() {
+        closePanel()
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(nil)
+    }
+
+    func quit() {
+        NSApp.terminate(nil)
+    }
+
+    /// Asks before "쓰기 다시 허용" runs for `disk` (`before` runs first once confirmed, e.g. to
+    /// close the window the button is in).
+    func confirmRestoreWrite(_ disk: NTFSDisk, before: (() -> Void)? = nil) {
+        let text = HostLogic.restoreWriteConfirmation(volume: disk.displayName)
+        enqueueAlert { [weak self] in
+            guard let self else { return }
+            let choice = self.runAlert(text.title, text.message, buttons: ["검사하고 쓰기 다시 허용", "취소"])
+            guard choice == .alertFirstButtonReturn else { return }
+            before?()
+            self.store.restoreWriteAccess(disk)
         }
     }
 
-    @ViewBuilder private var actions: some View {
-        HStack(spacing: 6) {
-            if disk.isMounted {
-                Button { store.open(disk) } label: { Image(systemName: "folder") }
-                    .help("Finder에서 열기").accessibilityLabel("Finder에서 열기")
-            }
-            if disk.canMount {
-                Button("연결") { store.mount(disk) }
-            } else if disk.isMounted, case .other = disk.driver, !disk.isThirdParty {
-                Button("NTFS Drive로 연결") { store.remount(disk) }
-            } else if disk.driver == .ours, disk.isMounted, disk.isReadOnly, disk.writeBlock == .device {
-                Button("다시 연결") { store.remount(disk) }
-                    .help("읽기 전용으로 연결된 디스크를 일반 모드로 다시 연결합니다.")
-            }
-            if canOfferRestore {
-                Button("쓰기 다시 허용…") { confirmRestore = true }
-                    .help("전체 검사 뒤 문제가 없으면 ‘안전하게 꺼내지 않음’ 표시를 지워 다시 쓸 수 있게 합니다")
-                    .disabled(store.checking != nil)
-            }
-            if disk.driver == .ours {
-                Button { store.check(disk) } label: { Image(systemName: "stethoscope") }
-                    .help("검사 (읽기만 함)").accessibilityLabel("검사")
-                    .disabled(store.checking != nil)
-            }
-            if !disk.isInternal {
-                Button { store.eject(disk) } label: { Image(systemName: "eject") }
-                    .help("꺼내기").accessibilityLabel("꺼내기")
+    // MARK: Launch at login
+
+    private func refreshLaunchAtLogin() {
+        let on = SMAppService.mainApp.status == .enabled
+        if on != launchAtLogin { launchAtLogin = on }
+    }
+
+    func setLaunchAtLogin(_ on: Bool) {
+        let service = SMAppService.mainApp
+        do {
+            if on { try service.register() } else { try service.unregister() }
+        } catch {
+            refreshLaunchAtLogin()
+            // Asking for the state it already has is not worth an alert, and a registration
+            // that waits for the user's approval is answered with how to give it (below).
+            if launchAtLogin != on, !(on && service.status == .requiresApproval) {
+                showAlert("로그인 항목을 바꾸지 못했습니다.\n\(error.localizedDescription)")
+                return
             }
         }
-        .buttonStyle(.bordered)
-    }
-
-    @ViewBuilder private var menuItems: some View {
-        if working {
-            Text("작업 중…")
-        } else if disk.isMounted {
-            Button("Finder에서 열기") { store.open(disk) }
-            Button("연결 해제") { store.unmount(disk) }
-        } else if disk.canMount {
-            Button("연결") { store.mount(disk) }
-        }
-        if !working, disk.driver == .ours { Button("검사") { store.check(disk) }.disabled(store.checking != nil) }
-        if !working, canOfferRestore { Button("쓰기 다시 허용…") { confirmRestore = true }.disabled(store.checking != nil) }
-        if !working, !disk.isInternal {
-            Button("꺼내기") { store.eject(disk) }
-            Divider()
-            Button("디스크 유틸리티에서 다시 포맷…") { store.formatWithDiskUtility() }
-        }
-    }
-}
-
-struct StatusBadge: View {
-    let disk: NTFSDisk
-
-    var body: some View {
-        let (text, color): (String, Color) = {
-            if !disk.isMounted { return ("연결 안 됨", .gray) }
-            if case .ours = disk.driver, !HostLogic.writeState(mountedReadOnly: disk.isReadOnly, block: disk.writeBlock).readOnly {
-                return ("읽기·쓰기", .green)
+        refreshLaunchAtLogin()
+        if on, service.status == .requiresApproval {
+            enqueueAlert { [weak self] in
+                let choice = self?.runAlert("로그인 항목을 허용해 주세요",
+                                            "시스템 설정 › 일반 › 로그인 항목 및 확장 프로그램에서 NTFS Drive를 켜면 로그인할 때 자동으로 열립니다.",
+                                            buttons: ["시스템 설정 열기", "닫기"])
+                if choice == .alertFirstButtonReturn { SMAppService.openSystemSettingsLoginItems() }
             }
-            return ("읽기 전용", .orange)
-        }()
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .foregroundStyle(color)
-            .background(color.opacity(0.15), in: Capsule())
-    }
-}
-
-struct EmptyState: View {
-    var body: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "externaldrive.badge.questionmark")
-                .font(.system(size: 44)).foregroundStyle(.tertiary)
-            Text("NTFS 디스크가 없습니다").font(.title3.weight(.semibold))
-            Text("Windows에서 쓰던 USB 메모리나 외장 디스크를 연결하면 여기에 나타납니다.")
-                .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
-        .padding(32)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-struct Footer: View {
-    private var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     }
 
-    var body: some View {
-        HStack {
-            Text("NTFS Drive \(version)").foregroundStyle(.secondary)
-            Spacer()
-            Text("꺼낼 때는 Finder나 이 창의 ⏏ 버튼을 쓰세요.").foregroundStyle(.tertiary)
-        }
-        .font(.caption)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-    }
-}
+    // MARK: What the store asks to show
 
-// MARK: - Results
+    private func observeStore() {
+        // @Published tells before the value is stored: the icon is drawn on the next turn.
+        store.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.updateStatusItem()
+                // A disk that just appeared may have failed to mount because the extension was
+                // turned off meanwhile: the icon should say so without the panel being opened.
+                let ids = Set(self.store.disks.map(\.id))
+                if !ids.isSubset(of: self.knownDisks) { self.store.refreshExtensionState() }
+                self.knownDisks = ids
+            }
+        }.store(in: &subscriptions)
 
-struct ResultSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    let title: String
-    let ok: Bool
-    let summary: String
-    let output: String
-    /// The disk "쓰기 다시 허용" is offered for (after a check that found only the mark).
-    var restorable: NTFSDisk? = nil
-    @EnvironmentObject private var store: DiskStore
-    @State private var confirmRestore = false
+        store.$alert.receive(on: DispatchQueue.main).sink { [weak self] message in
+            MainActor.assumeIsolated {
+                guard let self, let message else { return }
+                self.store.alert = nil
+                self.showAlert(message)
+            }
+        }.store(in: &subscriptions)
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.headline)
-                    Text(summary).font(.callout).foregroundStyle(.secondary)
+        store.$mountOffer.receive(on: DispatchQueue.main).sink { [weak self] offer in
+            MainActor.assumeIsolated {
+                guard let self, let offer else { return }
+                self.store.mountOffer = nil
+                self.enqueueAlert {
+                    let choice = self.runAlert("디스크가 연결 해제된 상태입니다", offer.message, buttons: ["연결", "닫기"])
+                    if choice == .alertFirstButtonReturn { self.store.mount(bsdName: offer.id) }
                 }
-            } icon: {
-                Image(systemName: ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                    .foregroundStyle(ok ? .green : .orange).font(.title)
             }
-            ScrollView {
-                Text(output.isEmpty ? "(출력 없음)" : output)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-            }
-            .frame(minHeight: 140, maxHeight: 260)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-            HStack {
-                if restorable != nil {
-                    Button("쓰기 다시 허용…") { confirmRestore = true }.disabled(store.checking != nil)
+        }.store(in: &subscriptions)
+
+        store.$needsFullDiskAccess.receive(on: DispatchQueue.main).sink { [weak self] needed in
+            MainActor.assumeIsolated {
+                guard let self, needed else { return }
+                self.store.needsFullDiskAccess = false
+                self.enqueueAlert {
+                    let choice = self.runAlert(
+                        "전체 디스크 접근 권한이 필요합니다",
+                        "macOS는 관리자 권한이 있어도 전체 디스크 접근 권한이 있는 앱만 디스크를 직접 검사할 수 있게 합니다. 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근 권한에서 NTFS Drive를 켠 뒤, 앱을 끝내고 다시 열어 시도하세요. 디스크는 아직 건드리지 않았습니다.",
+                        buttons: ["설정 열기", "취소"])
+                    if choice == .alertFirstButtonReturn { DiskStore.openFullDiskAccessSettings() }
                 }
-                Spacer()
-                Button("닫기") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }.store(in: &subscriptions)
+
+        store.$checkResult.receive(on: DispatchQueue.main).sink { [weak self] result in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard let result else { return self.closeWindow(.result) }
+                self.closePanel()
+                self.showWindow(.result, title: "\(result.disk) \(result.title)",
+                                content: ResultView(result: result) { [weak self] in self?.closeWindow(.result) }
+                                    .environmentObject(self.store).environmentObject(self))
+            }
+        }.store(in: &subscriptions)
+
+        store.$formatSetupShown.receive(on: DispatchQueue.main).sink { [weak self] shown in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard shown else { return self.closeWindow(.format) }
+                guard self.windows[.format] == nil else {
+                    NSApp.activate(ignoringOtherApps: true)
+                    self.windows[.format]?.makeKeyAndOrderFront(nil)
+                    self.windows[.format]?.orderFrontRegardless()
+                    return
+                }
+                self.closePanel()
+                self.showWindow(.format, title: "NTFS 포맷",
+                                content: FormatSetupView { [weak self] in self?.closeWindow(.format) }
+                                    .environmentObject(self.store).environmentObject(self))
+            }
+        }.store(in: &subscriptions)
+    }
+
+    // MARK: Alerts
+
+    /// Alerts are modal and can be asked for while another one is up (work on several disks
+    /// ends on its own time): they are shown one after another, on a later turn of the run loop.
+    private var pendingAlerts: [() -> Void] = []
+    private var showingAlert = false
+
+    private func enqueueAlert(_ show: @escaping () -> Void) {
+        pendingAlerts.append(show)
+        guard !showingAlert else { return }
+        showingAlert = true
+        // Not from here: the store's requests arrive in a main-queue block, and a modal run from
+        // inside one keeps the main queue (Disk Arbitration's callbacks, every main-actor task)
+        // from running until the alert is dismissed. A run loop block has no such hold.
+        RunLoop.main.perform(inModes: [.common]) {
+            MainActor.assumeIsolated {
+                while !self.pendingAlerts.isEmpty { self.pendingAlerts.removeFirst()() }
+                self.showingAlert = false
             }
         }
-        .padding(20)
-        .frame(width: 480)
-        .restoreWriteConfirmation(isPresented: $confirmRestore, disk: restorable) { dismiss() }
     }
-}
 
-private struct RestoreWriteConfirmation: ViewModifier {
-    @EnvironmentObject private var store: DiskStore
-    @Binding var isPresented: Bool
-    let disk: NTFSDisk?
-    let before: () -> Void
+    func showAlert(_ message: String) {
+        enqueueAlert { [weak self] in _ = self?.runAlert("NTFS Drive", message, buttons: ["확인"]) }
+    }
 
-    func body(content: Content) -> some View {
-        let text = HostLogic.restoreWriteConfirmation(volume: disk?.displayName ?? "")
-        content.alert(text.title, isPresented: $isPresented) {
-            Button("검사하고 쓰기 다시 허용") {
-                guard let disk else { return }
-                before()
-                store.restoreWriteAccess(disk)
-            }
-            Button("취소", role: .cancel) {}
-        } message: {
-            Text(text.message)
+    private func runAlert(_ title: String, _ message: String, buttons: [String]) -> NSApplication.ModalResponse {
+        // The panel closes when it loses the keyboard anyway; closing it first keeps the alert
+        // from coming up behind it.
+        closePanel()
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        buttons.forEach { alert.addButton(withTitle: $0) }
+        return alert.runModal()
+    }
+
+    // MARK: Windows
+
+    private func showWindow<Content: View>(_ kind: WindowKind, title: String, content: Content) {
+        let host = NSHostingController(rootView: content)
+        host.sizingOptions = .preferredContentSize
+        if let window = windows[kind] {
+            window.contentViewController = host
+            window.title = title
+        } else {
+            let window = NSWindow(contentViewController: host)
+            window.styleMask = [.titled, .closable]
+            window.title = title
+            window.isReleasedWhenClosed = false
+            window.delegate = self
+            window.center()
+            windows[kind] = window
         }
+        NSApp.activate(ignoringOtherApps: true)
+        windows[kind]?.makeKeyAndOrderFront(nil)
+        // Results arrive while the user works in another app, which may not hand over activation.
+        windows[kind]?.orderFrontRegardless()
     }
-}
 
-extension View {
-    /// The confirmation before "쓰기 다시 허용" runs for `disk` (`before` runs first, e.g. to
-    /// close the sheet the button is in).
-    func restoreWriteConfirmation(isPresented: Binding<Bool>, disk: NTFSDisk?, before: @escaping () -> Void = {}) -> some View {
-        modifier(RestoreWriteConfirmation(isPresented: isPresented, disk: disk, before: before))
+    private func closeWindow(_ kind: WindowKind) {
+        guard let window = windows.removeValue(forKey: kind) else { return }
+        window.close()
+        windowClosed(kind)
     }
-}
 
-// MARK: - Format
+    /// The close button of a window (closing from code takes the window out of `windows` first).
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              let kind = windows.first(where: { $0.value === window })?.key else { return }
+        windows[kind] = nil
+        windowClosed(kind)
+    }
 
-/// Offers to add "NTFS (NTFS Drive)" to Disk Utility's formats (once, and after updates).
-struct FormatSetupSheet: View {
-    @EnvironmentObject private var store: DiskStore
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(store.formatSupport == .outdated ? "디스크 유틸리티의 NTFS 포맷 업데이트" : "디스크 유틸리티에 NTFS 포맷 추가")
-                        .font(.headline)
-                    Text("포맷은 디스크 유틸리티에서 합니다.").font(.callout).foregroundStyle(.secondary)
-                }
-            } icon: {
-                Image(systemName: "externaldrive.badge.plus").font(.title).foregroundStyle(.tint)
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                Text(store.formatSupport == .outdated
-                     ? "디스크 유틸리티에 설치된 NTFS 포맷 도구가 이 앱과 버전이 달라 새것으로 바꿉니다."
-                     : "디스크 유틸리티의 포맷 목록에 ‘NTFS (NTFS Drive)’를 추가합니다.")
-                Text("관리자 암호가 필요합니다. 추가한 뒤 디스크 유틸리티가 열리면:")
-                Text("1. 왼쪽에서 외장 디스크를 고르고 ‘지우기’를 누릅니다.\n2. 포맷에서 ‘NTFS (NTFS Drive)’를 고르고 ‘지우기’를 누릅니다.")
-                    .foregroundStyle(.secondary)
-            }
-            .font(.callout)
-            .fixedSize(horizontal: false, vertical: true)
-            HStack {
-                if store.installingFormat { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("취소") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(store.formatSupport == .outdated ? "업데이트하고 디스크 유틸리티 열기" : "추가하고 디스크 유틸리티 열기") {
-                    store.installFormatSupport()
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(store.installingFormat)
-            }
+    private func windowClosed(_ kind: WindowKind) {
+        switch kind {
+        case .panel: if !popover.isShown { stopRefreshing() }
+        case .result: if store.checkResult != nil { store.checkResult = nil }
+        case .format: if store.formatSetupShown { store.formatSetupShown = false }
         }
-        .padding(20)
-        .frame(width: 460)
     }
 }

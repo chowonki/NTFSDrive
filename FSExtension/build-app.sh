@@ -59,6 +59,13 @@ if [[ "${INSTALL:-0}" == "1" ]]; then
     echo "설치 패키지로 설치된 앱이라 바꾸지 않았습니다. 설치: sudo installer -pkg build/NTFSDrive-$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist").pkg -target /" >&2
     exit 1
   fi
+  # The menu bar app keeps running (it may be a login item): quit it before its bundle is replaced.
+  was_running=0
+  if pgrep -x "NTFS Drive" >/dev/null; then
+    was_running=1
+    pkill -x "NTFS Drive" || true
+    for i in {1..50}; do pgrep -x "NTFS Drive" >/dev/null || break; sleep 0.1; done
+  fi
   rm -rf "/Applications/NTFS Drive.app"
   ditto "$APP" "/Applications/NTFS Drive.app"
   # LaunchServices re-registers an app at every launch while its bundle was modified less than
@@ -66,5 +73,6 @@ if [[ "${INSTALL:-0}" == "1" ]]; then
   # extension (mounted volumes go stale). Date the bundle back before registering it.
   touch -t 202601010000 "/Applications/NTFS Drive.app"
   "$LSR" -f -R "/Applications/NTFS Drive.app"
+  [[ "$was_running" == 1 ]] && open "/Applications/NTFS Drive.app"
 fi
 echo "완료: $APP"

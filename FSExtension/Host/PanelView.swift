@@ -62,10 +62,8 @@ struct PanelView: View {
                 .help("디스크 유틸리티에서 디스크를 NTFS로 포맷")
                 .accessibilityLabel("디스크 유틸리티에서 NTFS로 포맷")
             Menu {
-                Toggle("로그인할 때 열기", isOn: Binding(get: { app.launchAtLogin }, set: { app.setLaunchAtLogin($0) }))
-                Divider()
+                Button("설정…") { app.showSettings() }
                 Button("디스크 유틸리티에서 NTFS로 포맷…") { app.formatWithDiskUtility() }
-                Button("파일 시스템 확장 설정 열기") { app.openExtensionSettings() }
                 Divider()
                 Button("NTFS Drive 정보") { app.showAbout() }
                 Button("NTFS Drive 끝내기") { app.quit() }

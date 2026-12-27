@@ -43,6 +43,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    /// "설정…" of the main menu (⌘, while one of the app's windows has the keyboard).
+    @objc func showSettings(_ sender: Any?) { controller?.showSettings() }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     // While a check or mount/unmount is running, quitting would leave the disk unmounted.
@@ -71,6 +74,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         add("NTFS Drive", [
             NSMenuItem(title: "NTFS Drive 정보", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""),
+            .separator(),
+            NSMenuItem(title: "설정…", action: #selector(AppDelegate.showSettings(_:)), keyEquivalent: ","),
             .separator(),
             NSMenuItem(title: "NTFS Drive 끝내기", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"),
         ])
@@ -101,7 +106,7 @@ final class AppController: NSObject, ObservableObject, NSPopoverDelegate, NSWind
     private var subscriptions: Set<AnyCancellable> = []
     private var knownDisks: Set<String> = []
 
-    private enum WindowKind: Hashable { case panel, result, format }
+    private enum WindowKind: Hashable { case panel, result, format, settings }
     private var windows: [WindowKind: NSWindow] = [:]
 
     init(store: DiskStore) {
@@ -172,6 +177,7 @@ final class AppController: NSObject, ObservableObject, NSPopoverDelegate, NSWind
         let login = item("로그인할 때 열기", #selector(menuToggleLaunchAtLogin))
         login.state = launchAtLogin ? .on : .off
         menu.addItem(login)
+        menu.addItem(item("설정…", #selector(menuSettings), key: ","))
         menu.addItem(.separator())
         menu.addItem(item("NTFS Drive 정보", #selector(menuAbout)))
         menu.addItem(item("NTFS Drive 끝내기", #selector(menuQuit), key: "q"))
@@ -184,6 +190,7 @@ final class AppController: NSObject, ObservableObject, NSPopoverDelegate, NSWind
     @objc private func menuShowPanel() { showPanel() }
     @objc private func menuFormat() { formatWithDiskUtility() }
     @objc private func menuToggleLaunchAtLogin() { setLaunchAtLogin(!launchAtLogin) }
+    @objc private func menuSettings() { showSettings() }
     @objc private func menuAbout() { showAbout() }
     @objc private func menuQuit() { quit() }
 
@@ -299,6 +306,19 @@ final class AppController: NSObject, ObservableObject, NSPopoverDelegate, NSWind
     func openFullDiskAccessSettings() {
         closePanel()
         DiskStore.openFullDiskAccessSettings()
+    }
+
+    func showSettings() {
+        closePanel()
+        refresh()
+        if let window = windows[.settings] {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
+            return
+        }
+        showWindow(.settings, title: "NTFS Drive 설정",
+                   content: SettingsView().environmentObject(store).environmentObject(self))
     }
 
     func showAbout() {
@@ -513,6 +533,7 @@ final class AppController: NSObject, ObservableObject, NSPopoverDelegate, NSWind
         case .panel: if !popover.isShown { stopRefreshing() }
         case .result: if store.checkResult != nil { store.checkResult = nil }
         case .format: if store.formatSetupShown { store.formatSetupShown = false }
+        case .settings: break
         }
     }
 }

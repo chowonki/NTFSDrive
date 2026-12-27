@@ -9,7 +9,32 @@ import SwiftUI
 
 @main
 enum NTFSDriveMain {
+    /// The uninstaller runs the app with this argument, as the logged-in user, before it removes
+    /// it (Uninstaller/scripts/postinstall, which looks for this very text in the executable):
+    /// the "open at login" registration is the system's, per user, and only the app itself can
+    /// take it back. Nothing is shown and the app does not start.
+    static let unregisterLoginItemArgument = "--unregister-login-item"
+
+    /// Exit status of that run: 0 when no registration is left.
+    static func unregisterLoginItem() -> Int32 {
+        let service = SMAppService.mainApp
+        switch service.status {
+        case .notRegistered, .notFound: return 0
+        default: break
+        }
+        do { try service.unregister() } catch {
+            FileHandle.standardError.write(Data("NTFS Drive: \(error.localizedDescription)\n".utf8))
+        }
+        switch service.status {
+        case .notRegistered, .notFound: return 0
+        default: return 1
+        }
+    }
+
     @MainActor static func main() {
+        if CommandLine.arguments.dropFirst().contains(unregisterLoginItemArgument) {
+            exit(unregisterLoginItem())
+        }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate

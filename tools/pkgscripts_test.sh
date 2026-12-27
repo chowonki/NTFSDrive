@@ -34,7 +34,7 @@ setup() {
   printf '#!/bin/sh\nexec /bin/sh "$@"\n' > "$T/bin/sh"
   printf '#!/bin/sh\nexec /bin/cat "$@"\n' > "$T/bin/cat"
   # Commands that only log.
-  for c in pkill killall osascript open PlistBuddy pkgutil lsregister chown chmod mv ditto sleep touch; do
+  for c in pkill killall osascript open PlistBuddy pkgutil lsregister chown chmod mv ditto sleep touch codesign; do
     printf '#!/bin/sh\necho "%s $*" >> "%s/log"\nexit 0\n' "$c" "$T" > "$T/bin/$c"
   done
   for c in pgrep kill; do   # nothing of these is running
@@ -46,6 +46,7 @@ echo "rm \$*" >> "$T/log"
 for a in "\$@"; do case "\$a" in -*) ;; "$T"/*) ;; *) exit 0 ;; esac; done
 exec /bin/rm "\$@"
 EOF
+  printf '#!/bin/sh\necho "NFSHomeDirectory: %s/Users/tester"\n' "$T" > "$T/bin/dscl"
   cat > "$T/bin/stat" <<EOF
 #!/bin/sh
 case "\$2" in %Su) echo tester ;; %u) echo 501 ;; *) exec /usr/bin/stat "\$@" ;; esac
@@ -204,6 +205,64 @@ if prepare "$SRC/Uninstaller/scripts/postinstall" uninst; then
   elif ! volume_mounted disk90s1; then failed $s "disk90s1 left unmounted"
   elif ! /usr/bin/grep -qE "diskutil mount (/dev/)?disk90s1 as=tester" "$T/log"; then failed $s "not mounted as the console user"
   elif /usr/bin/grep -qE "^(pkill|rm|pkgutil|lsregister)" "$T/log"; then failed $s "removed or quit something: $(/usr/bin/grep -E '^(pkill|rm|pkgutil|lsregister)' "$T/log" | /usr/bin/head -3)"
+  else pass $s; fi
+else failed $s "prepare"; fi
+
+# The uninstaller has the app take back its "open at login" registration before removing it:
+# as the logged-in user, only a copy whose signature checks out and that knows the argument,
+# and never a copy in another user's home. The app paths are redirected into the scratch folder.
+fake_app() {   # fake_app <folder> <knows the argument: 1|0>
+  /bin/mkdir -p "$1/NTFS Drive.app/Contents/MacOS"
+  : > "$1/NTFS Drive.app/Contents/Info.plist"
+  {
+    echo '#!/bin/sh'
+    [ "$2" = 1 ] && echo '# --unregister-login-item'
+    echo "echo \"app \$* as=\${SUDO_STUB_USER:-root}\" >> \"$T/log\""
+  } > "$1/NTFS Drive.app/Contents/MacOS/NTFS Drive"
+  /bin/chmod +x "$1/NTFS Drive.app/Contents/MacOS/NTFS Drive"
+}
+prepare_uninstall_apps() {   # the script's app locations, inside $T
+  printf '#!/bin/sh\necho "PlistBuddy $*" >> "%s/log"\necho com.chowonki.NTFSDrive\n' "$T" > "$T/bin/PlistBuddy"
+  # Through a placeholder, and before the commands are redirected: the scratch folder's own
+  # path may contain /Users/.
+  /usr/bin/sed -e 's#"/Applications/#"@APPROOT@/Applications/#g' -e 's#/Users/#@APPROOT@/Users/#g' \
+    "$SRC/Uninstaller/scripts/postinstall" > "$T/uninst.src" || return 1
+  if /usr/bin/grep -nE '(^|[^@])/(Applications|Users)/' "$T/uninst.src"; then echo "  unredirected app location"; return 1; fi
+  prepare "$T/uninst.src" uninst || return 1
+  /usr/bin/sed -e "s#@APPROOT@#$T#g" "$T/uninst" > "$T/uninst.new" && /bin/mv "$T/uninst.new" "$T/uninst"
+}
+
+s=uninstall_unregisters_login_item
+setup $s
+fake_app "$T/Applications" 1
+fake_app "$T/Users/tester/Applications" 1
+fake_app "$T/Users/other/Applications" 1
+if prepare_uninstall_apps; then
+  run uninst; st=$?
+  n=$(/usr/bin/grep -c "^app --unregister-login-item as=tester$" "$T/log")
+  if [ $st != 0 ]; then failed $s "exit $st: $(/bin/cat "$T/uninst.out")"
+  elif [ "$n" != 2 ]; then failed $s "ran for $n apps as the console user, expected 2 (not the other user's): $(/usr/bin/grep '^app' "$T/log")"
+  elif ! /usr/bin/grep -q "^codesign --verify" "$T/log"; then failed $s "signature not checked"
+  elif [ "$(/usr/bin/grep -nE '^(app|rm) ' "$T/log" | /usr/bin/head -1 | /usr/bin/cut -d: -f2 | /usr/bin/cut -d' ' -f1)" != app ]; then failed $s "app removed before it was asked"
+  elif [ -e "$T/Applications/NTFS Drive.app" ] || [ -e "$T/Users/other/Applications/NTFS Drive.app" ]; then failed $s "apps left behind"
+  else pass $s; fi
+else failed $s "prepare"; fi
+
+# An older app does not know the argument and would open instead: it is not run (its signature
+# is fine here, so only that guard stops it). Neither is a copy whose signature does not check
+# out (it knows the argument, so only that guard stops it). The user is told both times.
+s=uninstall_skips_login_item
+setup $s
+fake_app "$T/Applications" 0
+fake_app "$T/Users/tester/Applications" 1
+if prepare_uninstall_apps; then
+  printf '#!/bin/sh\necho "codesign $*" >> "%s/log"\ncase "$*" in *"/Users/"*) exit 1 ;; esac\nexit 0\n' "$T" > "$T/bin/codesign"
+  run uninst; st=$?
+  if [ $st != 0 ]; then failed $s "exit $st: $(/bin/cat "$T/uninst.out")"
+  elif /usr/bin/grep -q "^app" "$T/log"; then failed $s "ran an app it must not run: $(/usr/bin/grep '^app' "$T/log")"
+  elif [ "$(/usr/bin/grep -c "^codesign --verify" "$T/log")" != 1 ]; then failed $s "signature checked for $(/usr/bin/grep -c '^codesign --verify' "$T/log") apps, expected only the one that knows the argument"
+  elif [ "$(/usr/bin/grep -c "시스템 설정" "$T/uninst.out")" != 2 ]; then failed $s "user not told about both skipped apps: $(/bin/cat "$T/uninst.out")"
+  elif [ -e "$T/Applications/NTFS Drive.app" ] || [ -e "$T/Users/tester/Applications/NTFS Drive.app" ]; then failed $s "apps left behind"
   else pass $s; fi
 else failed $s "prepare"; fi
 

@@ -46,7 +46,7 @@ unregister_login_item() {  # unregister_login_item <앱>
   case "$1" in "/Applications/"*) ;; "${chome:-/nonexistent}/"*) ;; *) return 0 ;; esac
   bin="$1/Contents/MacOS/NTFS Drive"
   [ -f "$bin" ] && [ -x "$bin" ] && [ ! -L "$bin" ] || return 0
-  if ! /usr/bin/grep -q -e "--unregister-login-item" "$bin" 2>/dev/null; then
+  if ! /usr/bin/grep -a -q -e "--unregister-login-item" "$bin" 2>/dev/null; then
     say "이 판의 앱은 ‘로그인할 때 열기’ 등록을 스스로 해제하지 못합니다. $login_item_hint"
     return 0
   fi

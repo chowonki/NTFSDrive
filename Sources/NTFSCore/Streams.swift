@@ -15,7 +15,16 @@ import Foundation
 /// can't be handed over as an extended attribute are left out of the listing: encrypted ones and
 /// ones larger than `MacXattr.maxSize`. Stream names compare case-insensitively on NTFS, so two
 /// attributes differing only in case are the same attribute here.
+///
+/// One stream is not an extended attribute: an empty stream named "MacExecutable" marks a file
+/// as executable (see `setMacMode`). It is not listed or read as an attribute and can't be
+/// removed as one; setting an attribute of that name marks the file (a copy from a file system
+/// that shows the stream as an attribute then carries the permission instead of failing).
 public enum MacXattr {
+    static let executableStream: [UInt16] = Array("MacExecutable".utf16)
+    static func isExecutableMarker(_ stream: [UInt16]) -> Bool {
+        String(utf16Units: stream).uppercased() == "MACEXECUTABLE"
+    }
     public static let finderInfo = "com.apple.FinderInfo"
     public static let resourceFork = "com.apple.ResourceFork"
     static let afpInfoStream: [UInt16] = Array("AFP_AfpInfo".utf16)
@@ -37,7 +46,9 @@ public enum MacXattr {
         guard u.count <= 255 else { throw NTFSError.nameTooLong }
         // The SFM streams are reserved for the two Mac attributes above.
         let upper = String(utf16Units: u).uppercased()
-        if upper == "AFP_AFPINFO" || upper == "AFP_RESOURCE" { throw NTFSError.invalidArgument("reserved attribute name") }
+        if upper == "AFP_AFPINFO" || upper == "AFP_RESOURCE" || isExecutableMarker(u) {
+            throw NTFSError.invalidArgument("reserved attribute name")
+        }
         return u
     }
 
@@ -87,6 +98,8 @@ extension NTFSVolume {
     /// NFD, with or without the Windows-safe stand-ins, a lone surrogate's stand-in), so every
     /// listed name reaches its own stream. The two SFM streams answer only to their Mac names.
     func xattrStream(_ f: NTFSFile, _ name: String) throws -> Attribute? {
+        // The executable marker is no attribute: there is none of its name to read or remove.
+        if NTFSNames.candidates(name).contains(where: MacXattr.isExecutableMarker) { return nil }
         let primary = try MacXattr.streamName(name)
         if let a = stream(f, primary) { return a }
         if name == MacXattr.finderInfo || name == MacXattr.resourceFork { return nil }
@@ -96,7 +109,8 @@ extension NTFSVolume {
             if let a = stream(f, u) { return a }
         }
         // As listed: the stream whose displayed name is exactly this one.
-        return namedStreams(f).first { Array(MacXattr.xattrName($0.name).utf16) == Array(name.utf16) &&
+        return namedStreams(f).first { !MacXattr.isExecutableMarker($0.name) &&
+            Array(MacXattr.xattrName($0.name).utf16) == Array(name.utf16) &&
             MacXattr.xattrName($0.name) != MacXattr.finderInfo && MacXattr.xattrName($0.name) != MacXattr.resourceFork }
     }
 
@@ -280,7 +294,7 @@ extension NTFSVolume {
         guard let f = current(f) else { return [] }
         var out: [String] = []
         for a in namedStreams(f) where !a.isEncrypted && a.size <= UInt64(MacXattr.maxSize) {
-            if isWOFData(f, a) { continue }
+            if isWOFData(f, a) || MacXattr.isExecutableMarker(a.name) { continue }
             let n = MacXattr.xattrName(a.name)
             if n == MacXattr.finderInfo {
                 guard let v = try? streamValue(a), let info = MacXattr.finderInfo(fromAfpInfo: v), info.contains(where: { $0 != 0 }) else { continue }
@@ -335,6 +349,9 @@ extension NTFSVolume {
         guard value.count <= MacXattr.maxSize else { throw NTFSError.tooLarge("attribute larger than \(MacXattr.maxSize) bytes") }
         let f = try file(record)
         if let s = sequence, f.sequence != s { throw NTFSError.notFound }
+        if NTFSNames.candidates(name).contains(where: MacXattr.isExecutableMarker) {
+            return try setMacExecutable(f, true)
+        }
         let exists = try xattr(f, name: name) != nil
         if policy == .create && exists { throw NTFSError.exists }
         if policy == .replace && !exists { throw NTFSError.notFound }

@@ -101,7 +101,7 @@ public final class DirectoryCookies {
 ///                  Git for Windows (.git/objects) and copies from CDs mark many files
 ///                  READONLY, and an immutable file can't be deleted or renamed on the Mac at
 ///                  all (rm, git, rsync would fail with EPERM). A read-only file shows as mode
-///                  0444 instead, and `chmod u+w` clears READONLY again (`setMacMode`), as
+///                  0444 (0555 when executable) instead, and `chmod u+w` clears READONLY again (`setMacMode`), as
 ///                  before. Windows sets READONLY on folders to mark customized ones
 ///                  (desktop.ini), not to protect them, so a folder can't be locked (ENOTSUP).
 /// Other protections (append-only, system immutable, no-unlink, opaque) can't be stored and are
@@ -146,18 +146,44 @@ extension NTFSVolume {
         try setFileAttributes(record: record, sequence: sequence, set: set, clear: clear)
     }
 
+    /// Whether a regular file is marked executable (see `setMacMode`).
+    public func isMacExecutable(_ f: NTFSFile) -> Bool {
+        !f.isDirectory && f.linkTag == nil && f.attributes.contains {
+            $0.type == AttrType.data.rawValue && !$0.name.isEmpty && MacXattr.isExecutableMarker($0.name)
+        }
+    }
+
     /// Applies a chmod to a regular file: no write permission at all makes it read-only
-    /// (FILE_ATTRIBUTE_READONLY), any write permission clears that. Other permission bits are
-    /// not stored. Folders and links are left alone.
+    /// (FILE_ATTRIBUTE_READONLY), any write permission clears that. Any execute permission is
+    /// kept as an empty stream named "MacExecutable" (NTFS has nowhere else to keep it, and
+    /// programs unpacked or copied onto the volume must stay runnable); Windows carries the
+    /// stream along with the file. Other permission bits are not stored. Folders and links are
+    /// left alone, and so is the mark on files whose streams can't be changed (Windows
+    /// placeholders such as WOF-compressed files, system files): there chmod succeeds as it
+    /// did before execute permission was kept.
     public func setMacMode(record: UInt64, sequence: UInt16? = nil, mode: UInt32) throws {
         lock.lock(); defer { lock.unlock() }
         let f = try file(record)
         if let s = sequence, f.sequence != s { throw NTFSError.notFound }
         guard !f.isDirectory, f.linkTag == nil else { return }
         let readOnly = mode & 0o222 == 0
-        if (f.fileAttributes & FileAttr.readOnly != 0) == readOnly { return }
-        try setFileAttributes(record: record, sequence: sequence, set: readOnly ? FileAttr.readOnly : 0,
-                              clear: readOnly ? 0 : FileAttr.readOnly)
+        if (f.fileAttributes & FileAttr.readOnly != 0) != readOnly {
+            try setFileAttributes(record: record, sequence: sequence, set: readOnly ? FileAttr.readOnly : 0,
+                                  clear: readOnly ? 0 : FileAttr.readOnly)
+        }
+        try setMacExecutable(f, mode & 0o111 != 0)
+    }
+
+    /// Adds or removes the mark of an executable file (nothing on a file that can't carry it).
+    func setMacExecutable(_ f: NTFSFile, _ executable: Bool) throws {
+        guard !f.isDirectory, f.linkTag == nil, isMacExecutable(f) != executable else { return }
+        if f.record < MFTRef.firstUser { return }
+        if let tag = f.reparseTag, !ReparseTag.isNameSurrogate(tag) { return }
+        if executable {
+            try setStream(f.record, sequence: f.sequence, name: MacXattr.executableStream, value: [])
+        } else if let a = namedStreams(f).first(where: { MacXattr.isExecutableMarker($0.name) }) {
+            try removeStream(f.record, sequence: f.sequence, name: a.name)
+        }
     }
 
     /// Sets times as macOS file systems do: a modification time set earlier than the creation

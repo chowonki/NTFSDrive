@@ -546,10 +546,11 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         let link = f.linkTag != nil
         let dir = f.isDirectory && !link
         // Read-only files show without write permission (not as immutable, see MacFlags);
-        // other permissions aren't stored.
+        // a file marked executable shows with execute permission. Other permissions aren't stored.
         let ro = !dir && f.fileAttributes & FileAttr.readOnly != 0
+        let exec: UInt32 = ntfs.isMacExecutable(f) ? 0o111 : 0
         a.type = link ? .symlink : dir ? .directory : .file
-        a.mode = link ? UInt32(S_IFLNK | 0o755) : dir ? UInt32(S_IFDIR | 0o755) : UInt32(S_IFREG | (ro ? 0o444 : 0o644))
+        a.mode = link ? UInt32(S_IFLNK | 0o755) : dir ? UInt32(S_IFDIR | 0o755) : UInt32(S_IFREG | (ro ? 0o444 : 0o644)) | exec
         // Hard links: the file's names (a Win32 name and its DOS alias count once). A file
         // deleted while open has none left: 0, which is how programs tell.
         let names = f.fileNames.filter { $0.namespace != 2 }
@@ -592,7 +593,8 @@ final class NTFSFSVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpera
         c.supportsFastStatFS = true
         // Locking (UF_IMMUTABLE) sets the read-only attribute (files only, see MacFlags).
         c.doesNotSupportImmutableFiles = false
-        c.doesNotSupportSettingFilePermissions = true
+        // Execute permission and "no write permission" are kept (see `setMacMode`).
+        c.doesNotSupportSettingFilePermissions = false
         c.caseFormat = .insensitiveCasePreserving
         return c
     }
